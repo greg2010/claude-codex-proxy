@@ -1,0 +1,8 @@
+[Unit]
+Description=claude-codex-proxy socket
+
+[Socket]
+ListenStream=127.0.0.1:8787
+
+[Install]
+WantedBy=sockets.target

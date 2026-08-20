@@ -1,0 +1,8 @@
+[Unit]
+Description=claude-codex-proxy
+Requires=claude-codex-proxy.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/claude-codex-proxy serve
+Environment=RUST_LOG=info

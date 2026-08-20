@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Launch Claude Code through the local claude-codex-proxy: run Codex login on
+# first use, start the socket-activated proxy, then exec claude.
+set -euo pipefail
+
+auth_file="${CCP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy}/codex/auth.json"
+if [[ ! -s "$auth_file" ]]; then
+  printf 'No Codex credentials at %s; starting login.\n' "$auth_file" >&2
+  claude-codex-proxy login
+fi
+
+if ! systemctl --user start claude-codex-proxy.socket 2>/dev/null; then
+  printf 'warning: could not start claude-codex-proxy.socket; checking for a manually started proxy\n' >&2
+fi
+
+export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:8787}"
+
+host_port="${ANTHROPIC_BASE_URL#*://}"
+host_port="${host_port%%/*}"
+host="${host_port%%:*}"
+port="${host_port##*:}"
+if [[ "$port" == "$host" ]]; then
+  port=80
+fi
+# shellcheck disable=SC2016
+if ! timeout 2 bash -c ':> "/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
+  printf 'error: nothing listening on %s:%s; start claude-codex-proxy and retry\n' "$host" "$port" >&2
+  exit 1
+fi
+
+exec claude "$@"
