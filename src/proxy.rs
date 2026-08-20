@@ -20,9 +20,23 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) relay_client: Client,
-    pub(crate) codex: Arc<CodexProvider>,
-    pub(crate) rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+    relay_client: Client,
+    codex: Arc<CodexProvider>,
+    rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+}
+
+impl AppState {
+    pub(crate) fn new(
+        relay_client: Client,
+        codex: Arc<CodexProvider>,
+        rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+    ) -> Self {
+        Self {
+            relay_client,
+            codex,
+            rate_limits,
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -73,11 +73,11 @@ async fn serve(port: u16, idle_timeout: Duration) -> anyhow::Result<()> {
     // Default features are disabled so this client cannot transparently decompress
     // a relay response while retaining its original Content-Encoding header.
     let relay_client = Client::builder().build()?;
-    let state = AppState {
+    let state = AppState::new(
         relay_client,
-        codex: Arc::new(CodexProvider::new()),
-        rate_limits: Arc::new(Mutex::new(None)),
-    };
+        Arc::new(CodexProvider::new()),
+        Arc::new(Mutex::new(None)),
+    );
     let idle = IdleTracker::new();
     let app = Router::new()
         .fallback(proxy_request)

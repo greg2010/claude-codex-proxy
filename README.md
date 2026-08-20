@@ -28,6 +28,17 @@ Installs the `claude-codex-proxy` binary, the `claudex` launcher, and systemd
 user units. The PKGBUILD builds from the local git HEAD, so the repo needs at
 least one commit. Elsewhere: `cargo install --path .`.
 
+## Enable
+
+```sh
+systemctl --user enable --now claude-codex-proxy.socket
+```
+
+The service has no `[Install]` section; the socket unit is what's enabled
+for socket activation on `127.0.0.1:8787`. `claudex` also starts the socket
+itself if it isn't already running, so this step is only needed to have it
+available without running `claudex` first.
+
 ## Use
 
 ```sh
