@@ -11,10 +11,11 @@ normal models; the proxy swaps them per family and forwards to Codex:
 | haiku | `gpt-5.6-luna` |
 
 Matching is by family substring on `POST /v1/messages`, so full ids
-(`claude-opus-5`, dated haiku ids) and bare aliases both match, including
-background traffic (verifier, topic detection). Explicit `gpt-*` model ids
-pass to Codex unchanged. Any other model (e.g. fable) and every other path relay to Anthropic with
-bodies unmodified; headers pass through minus hop-by-hop, with Host rewritten.
+(`claude-opus-5`, dated haiku ids) and bare aliases both match. Toolless
+Messages requests relay to Anthropic as side queries, except explicit `gpt-*`
+model ids, which pass to Codex unchanged. Any other model (e.g. fable) and
+every other path relay to Anthropic with bodies unmodified; headers pass through
+minus hop-by-hop, with Host rewritten.
 Codex responses carry the most recently relayed Anthropic rate-limit headers
 so the client's quota display stays populated during Codex traffic.
 

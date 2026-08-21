@@ -42,6 +42,25 @@ impl AppState {
 #[derive(Deserialize)]
 struct ModelPeek {
     model: String,
+    tools: Option<serde_json::Value>,
+}
+
+fn is_anthropic_side_request(headers: &HeaderMap, body: &[u8]) -> bool {
+    if headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.contains("auto-mode-classifier"))
+    {
+        return true;
+    }
+
+    let Ok(peek) = serde_json::from_slice::<ModelPeek>(body) else {
+        return true;
+    };
+
+    // Toolless Messages requests are Claude Code side queries, not model traffic.
+    !matches!(peek.tools, Some(serde_json::Value::Array(ref tools)) if !tools.is_empty())
 }
 
 #[cfg(test)]
@@ -86,18 +105,29 @@ pub(crate) async fn proxy_request(State(state): State<AppState>, request: Reques
         let requested_model = serde_json::from_slice::<ModelPeek>(&body)
             .ok()
             .map(|peek| peek.model);
-        if let Some(model) = requested_model.as_deref().and_then(codex_model_for) {
+        let is_explicit_gpt = requested_model
+            .as_deref()
+            .is_some_and(|model| model.starts_with("gpt-"));
+        if !is_explicit_gpt && is_anthropic_side_request(&parts.headers, &body) {
+            info!(
+                requested_model = requested_model
+                    .as_deref()
+                    .unwrap_or("<missing-or-malformed>"),
+                "relaying side request to Anthropic"
+            );
+        } else if let Some(model) = requested_model.as_deref().and_then(codex_model_for) {
             info!(requested_model = requested_model.as_deref(), codex_model = %model, "routing Messages request to Codex");
             let mut response = handle_codex(&state.codex, body, model).await;
             apply_rate_limit_headers(&state.rate_limits, &mut response);
             return response;
+        } else {
+            info!(
+                requested_model = requested_model
+                    .as_deref()
+                    .unwrap_or("<missing-or-malformed>"),
+                "relaying Messages request to Anthropic"
+            );
         }
-        info!(
-            requested_model = requested_model
-                .as_deref()
-                .unwrap_or("<missing-or-malformed>"),
-            "relaying Messages request to Anthropic"
-        );
     }
 
     info!(method = %parts.method, path = %parts.uri.path(), "relaying request to Anthropic");
@@ -174,6 +204,52 @@ mod tests {
 
         for (body, expected) in cases {
             assert_eq!(codex_model(body).as_deref(), expected, "body: {:?}", body);
+        }
+    }
+
+    #[test]
+    fn side_requests_relay_to_anthropic() {
+        let cases = [
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929"}"#.as_slice(),
+                None,
+                true,
+            ),
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                br#"{"model":"gpt-5.6-luna","tools":[{}]}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929","tools":[]}"#.as_slice(),
+                None,
+                true,
+            ),
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#.as_slice(),
+                Some("feature,auto-mode-classifier-2026-07-16,other"),
+                true,
+            ),
+            (br#"{not json}"#.as_slice(), None, true),
+        ];
+
+        for (body, anthropic_beta, expected) in cases {
+            let mut headers = HeaderMap::new();
+            if let Some(anthropic_beta) = anthropic_beta {
+                headers.insert("anthropic-beta", anthropic_beta.parse().unwrap());
+            }
+            assert_eq!(
+                is_anthropic_side_request(&headers, body),
+                expected,
+                "body: {:?}, anthropic-beta: {:?}",
+                body,
+                anthropic_beta
+            );
         }
     }
 }
