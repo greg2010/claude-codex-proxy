@@ -17,6 +17,7 @@ use tracing::{error, info};
 use crate::relay::{apply_rate_limit_headers, relay};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const AUTO_MODE_CLASSIFIER: &[u8] = b"auto-mode-classifier";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -45,28 +46,40 @@ struct ModelPeek {
     tools: Option<serde_json::Value>,
 }
 
-fn is_anthropic_side_request(headers: &HeaderMap, body: &[u8]) -> bool {
-    if headers
-        .get_all("anthropic-beta")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| value.contains("auto-mode-classifier"))
-    {
-        return true;
-    }
-
-    let Ok(peek) = serde_json::from_slice::<ModelPeek>(body) else {
-        return true;
-    };
-
-    // Toolless Messages requests are Claude Code side queries, not model traffic.
-    !matches!(peek.tools, Some(serde_json::Value::Array(ref tools)) if !tools.is_empty())
+#[derive(Debug, PartialEq, Eq)]
+enum MessagesRoute {
+    RelayToAnthropic,
+    Codex(String),
 }
 
-#[cfg(test)]
-fn codex_model(body: &[u8]) -> Option<String> {
-    let peek = serde_json::from_slice::<ModelPeek>(body).ok()?;
-    codex_model_for(&peek.model)
+fn messages_route(headers: &HeaderMap, body: &[u8]) -> MessagesRoute {
+    let Ok(peek) = serde_json::from_slice::<ModelPeek>(body) else {
+        return MessagesRoute::RelayToAnthropic;
+    };
+    let Some(codex_model) = codex_model_for(&peek.model) else {
+        return MessagesRoute::RelayToAnthropic;
+    };
+
+    if peek.model.starts_with("gpt-") {
+        return MessagesRoute::Codex(codex_model);
+    }
+
+    if headers.get_all("anthropic-beta").iter().any(|value| {
+        value
+            .as_bytes()
+            .windows(AUTO_MODE_CLASSIFIER.len())
+            .any(|window| window == AUTO_MODE_CLASSIFIER)
+    }) {
+        return MessagesRoute::RelayToAnthropic;
+    }
+
+    match peek.tools {
+        None | Some(serde_json::Value::Null) => MessagesRoute::RelayToAnthropic,
+        Some(serde_json::Value::Array(tools)) if tools.is_empty() => {
+            MessagesRoute::RelayToAnthropic
+        }
+        Some(_) => MessagesRoute::Codex(codex_model),
+    }
 }
 
 // Family substring matching covers full ids (claude-opus-5, dated haiku ids)
@@ -101,33 +114,14 @@ pub(crate) async fn proxy_request(State(state): State<AppState>, request: Reques
         }
     };
 
-    if parts.method == Method::POST && parts.uri.path() == "/v1/messages" {
-        let requested_model = serde_json::from_slice::<ModelPeek>(&body)
-            .ok()
-            .map(|peek| peek.model);
-        let is_explicit_gpt = requested_model
-            .as_deref()
-            .is_some_and(|model| model.starts_with("gpt-"));
-        if !is_explicit_gpt && is_anthropic_side_request(&parts.headers, &body) {
-            info!(
-                requested_model = requested_model
-                    .as_deref()
-                    .unwrap_or("<missing-or-malformed>"),
-                "relaying side request to Anthropic"
-            );
-        } else if let Some(model) = requested_model.as_deref().and_then(codex_model_for) {
-            info!(requested_model = requested_model.as_deref(), codex_model = %model, "routing Messages request to Codex");
-            let mut response = handle_codex(&state.codex, body, model).await;
-            apply_rate_limit_headers(&state.rate_limits, &mut response);
-            return response;
-        } else {
-            info!(
-                requested_model = requested_model
-                    .as_deref()
-                    .unwrap_or("<missing-or-malformed>"),
-                "relaying Messages request to Anthropic"
-            );
-        }
+    if parts.method == Method::POST
+        && parts.uri.path() == "/v1/messages"
+        && let MessagesRoute::Codex(model) = messages_route(&parts.headers, &body)
+    {
+        info!(codex_model = %model, "routing Messages request to Codex");
+        let mut response = handle_codex(&state.codex, body, model).await;
+        apply_rate_limit_headers(&state.rate_limits, &mut response);
+        return response;
     }
 
     info!(method = %parts.method, path = %parts.uri.path(), "relaying request to Anthropic");
@@ -172,83 +166,112 @@ async fn handle_codex(provider: &CodexProvider, body: Bytes, model: String) -> R
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderValue;
+
     use super::*;
 
     #[test]
-    fn model_peek_replaces_claude_families_and_passes_gpt_through() {
+    fn messages_route_decides_anthropic_or_codex() {
         let cases = [
             (
-                br#"{"model":"gpt-5.6-luna","unknown":true}"#.as_slice(),
-                Some("gpt-5.6-luna"),
-            ),
-            (
-                br#"{"model":"claude-opus-5"}"#.as_slice(),
-                Some("gpt-5.6-sol"),
-            ),
-            (br#"{"model":"opus"}"#.as_slice(), Some("gpt-5.6-sol")),
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929"}"#.as_slice(),
-                Some("gpt-5.6-terra"),
-            ),
-            (br#"{"model":"sonnet"}"#.as_slice(), Some("gpt-5.6-terra")),
-            (
-                br#"{"model":"claude-haiku-4-5-20251001"}"#.as_slice(),
-                Some("gpt-5.6-luna"),
-            ),
-            (br#"{"model":"haiku"}"#.as_slice(), Some("gpt-5.6-luna")),
-            (br#"{"model":"fable"}"#.as_slice(), None),
-            (br#"{"model":"claude-fable-5"}"#.as_slice(), None),
-            (br#"{"messages":[]}"#.as_slice(), None),
-            (br#"{not json}"#.as_slice(), None),
-        ];
-
-        for (body, expected) in cases {
-            assert_eq!(codex_model(body).as_deref(), expected, "body: {:?}", body);
-        }
-    }
-
-    #[test]
-    fn side_requests_relay_to_anthropic() {
-        let cases = [
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929"}"#.as_slice(),
+                br#"{"model":"gpt-5.6-luna"}"#.as_slice(),
                 None,
-                true,
-            ),
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#.as_slice(),
-                None,
-                false,
+                Some("gpt-5.6-luna"),
             ),
             (
                 br#"{"model":"gpt-5.6-luna","tools":[{}]}"#.as_slice(),
+                Some("auto-mode-classifier"),
+                Some("gpt-5.6-luna"),
+            ),
+            (
+                br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
                 None,
-                false,
+                Some("gpt-5.6-sol"),
+            ),
+            (
+                br#"{"model":"opus","tools":{}}"#.as_slice(),
+                None,
+                Some("gpt-5.6-sol"),
+            ),
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929"}"#.as_slice(),
+                None,
+                None,
+            ),
+            (
+                br#"{"model":"sonnet","tools":[{}]}"#.as_slice(),
+                None,
+                Some("gpt-5.6-terra"),
+            ),
+            (
+                br#"{"model":"claude-haiku-4-5-20251001","tools":[{}]}"#.as_slice(),
+                None,
+                Some("gpt-5.6-luna"),
+            ),
+            (
+                br#"{"model":"haiku","tools":[{}]}"#.as_slice(),
+                None,
+                Some("gpt-5.6-luna"),
+            ),
+            (
+                br#"{"model":"claude-sonnet-4-5-20250929","tools":null}"#.as_slice(),
+                None,
+                None,
             ),
             (
                 br#"{"model":"claude-sonnet-4-5-20250929","tools":[]}"#.as_slice(),
                 None,
-                true,
+                None,
             ),
             (
                 br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#.as_slice(),
                 Some("feature,auto-mode-classifier-2026-07-16,other"),
-                true,
+                None,
             ),
-            (br#"{not json}"#.as_slice(), None, true),
+            (br#"{"model":"fable","tools":[{}]}"#.as_slice(), None, None),
+            (br#"{"messages":[]}"#.as_slice(), None, None),
+            (br#"{not json}"#.as_slice(), None, None),
         ];
 
-        for (body, anthropic_beta, expected) in cases {
+        for (body, anthropic_beta, codex_model) in cases {
             let mut headers = HeaderMap::new();
             if let Some(anthropic_beta) = anthropic_beta {
                 headers.insert("anthropic-beta", anthropic_beta.parse().unwrap());
             }
+            let expected = codex_model.map_or(MessagesRoute::RelayToAnthropic, |model| {
+                MessagesRoute::Codex(model.to_owned())
+            });
             assert_eq!(
-                is_anthropic_side_request(&headers, body),
+                messages_route(&headers, body),
                 expected,
                 "body: {:?}, anthropic-beta: {:?}",
                 body,
                 anthropic_beta
+            );
+        }
+    }
+
+    #[test]
+    fn classifier_header_matches_all_raw_values() {
+        let body = br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#;
+        let cases = [
+            vec![
+                "feature".parse().unwrap(),
+                "auto-mode-classifier".parse().unwrap(),
+            ],
+            vec![HeaderValue::from_bytes(b"\xffauto-mode-classifier").unwrap()],
+        ];
+
+        for values in cases {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append("anthropic-beta", value);
+            }
+            assert_eq!(
+                messages_route(&headers, body),
+                MessagesRoute::RelayToAnthropic,
+                "headers: {:?}",
+                headers
             );
         }
     }
