@@ -2,6 +2,7 @@ mod idle;
 mod proxy;
 mod relay;
 mod routing_config;
+mod usage_file;
 
 use std::{
     net::SocketAddr,

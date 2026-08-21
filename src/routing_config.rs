@@ -39,6 +39,7 @@ impl Tier {
 pub(crate) struct ModelRouting {
     models: HashMap<Tier, Option<String>>,
     from_file: bool,
+    usage_file: bool,
 }
 
 impl ModelRouting {
@@ -54,6 +55,11 @@ impl ModelRouting {
         self.from_file
     }
 
+    /// Reports whether Codex usage snapshots are written to the sidecar file.
+    pub(crate) fn usage_file(&self) -> bool {
+        self.usage_file
+    }
+
     /// Provides the built-in Codex mapping when no routing file exists.
     pub(crate) fn defaults() -> Self {
         Self {
@@ -62,6 +68,7 @@ impl ModelRouting {
                 .map(|(tier, model)| (tier, Some(model.to_owned())))
                 .collect(),
             from_file: false,
+            usage_file: true,
         }
     }
 }
@@ -70,6 +77,12 @@ impl ModelRouting {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     models: HashMap<String, String>,
+    #[serde(default = "default_usage_file")]
+    usage_file: bool,
+}
+
+fn default_usage_file() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,6 +248,7 @@ pub(crate) fn parse_config(contents: &[u8]) -> Result<ModelRouting> {
     Ok(ModelRouting {
         models,
         from_file: true,
+        usage_file: config.usage_file,
     })
 }
 
@@ -300,6 +314,25 @@ mod tests {
         for (model, actual, expected) in cases {
             assert_eq!(actual, expected, "{model}");
         }
+    }
+
+    #[test]
+    fn usage_file_defaults_to_enabled_and_rejects_invalid_values() {
+        let cases = [
+            (br#"{"models":{}}"#.as_slice(), Ok(true)),
+            (br#"{"models":{},"usage_file":false}"#.as_slice(), Ok(false)),
+            (br#"{"models":{},"usage_file":true}"#.as_slice(), Ok(true)),
+            (br#"{"models":{},"usage_file":"false"}"#.as_slice(), Err(())),
+        ];
+        for (contents, expected) in cases {
+            assert_eq!(
+                parse_config(contents)
+                    .map(|config| config.usage_file())
+                    .map_err(|_| ()),
+                expected
+            );
+        }
+        assert!(ModelRouting::defaults().usage_file());
     }
 
     #[test]

@@ -38,6 +38,22 @@ mapping and are logged; deleting the file restores the built-in defaults.
 Models selected by this file bypass the upstream global Codex model override.
 Built-in defaults remain subject to `codex.model` or `CCP_CODEX_MODEL`.
 
+## Codex usage sidecar
+
+After each Codex-handled Messages request, the proxy writes Codex subscription
+usage for statusline consumers to `$XDG_RUNTIME_DIR/claude-codex-proxy/usage.json`.
+Without `XDG_RUNTIME_DIR`, it uses `/tmp/claude-codex-proxy-<uid>.json`.
+The file is private and atomically replaced.
+
+```json
+{"windows":[{"label":"5h","used_percentage":42.0,"resets_at":1755763200,"window_minutes":300}],"credits":{"has_credits":true,"balance":12.5},"limit_reached":false,"captured_at":1755760000}
+```
+
+`windows` can also use `"weekly"`, `<minutes>m`, or `"unknown"` labels. Add
+`"usage_file": false` at the top level of `routing.json` to disable writing
+and remove the existing sidecar. The key defaults to `true` when omitted or
+when `routing.json` is absent.
+
 Codex responses carry the most recently relayed Anthropic rate-limit headers
 so the client's quota display stays populated during Codex traffic.
 

@@ -1,10 +1,12 @@
 use std::{
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, RwLock},
+    task::{Context, Poll},
 };
 
 use axum::{
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode},
     response::Response,
@@ -31,6 +33,7 @@ pub(crate) struct AppState {
     codex: Arc<CodexProvider>,
     rate_limits: Arc<Mutex<Option<HeaderMap>>>,
     routing: Arc<RwLock<RoutingConfig>>,
+    usage_file: Arc<crate::usage_file::UsageFileHandle>,
 }
 
 impl AppState {
@@ -40,11 +43,13 @@ impl AppState {
         rate_limits: Arc<Mutex<Option<HeaderMap>>>,
         routing: RoutingConfig,
     ) -> Self {
+        let usage_file_enabled = routing.routing().usage_file();
         Self {
             relay_client,
             codex,
             rate_limits,
             routing: Arc::new(RwLock::new(routing)),
+            usage_file: Arc::new(crate::usage_file::UsageFileHandle::new(usage_file_enabled)),
         }
     }
 }
@@ -118,8 +123,13 @@ fn request_routing(state: &AppState) -> ModelRouting {
             }
         };
         if config.has_same_fingerprint(&routing_config) {
+            let usage_file_enabled = config.routing().usage_file();
             config.install(update);
-            return config.routing();
+            let routing = config.routing();
+            if routing.usage_file() != usage_file_enabled {
+                state.usage_file.set_enabled(routing.usage_file());
+            }
+            return routing;
         }
     }
 
@@ -130,6 +140,81 @@ fn request_routing(state: &AppState) -> ModelRouting {
             error.into_inner().routing()
         }
     }
+}
+
+fn capture_usage_snapshot(codex: &CodexProvider, usage_file: &crate::usage_file::UsageFileHandle) {
+    usage_file.capture_snapshot(codex);
+}
+
+fn refresh_usage_snapshot(
+    codex: Arc<CodexProvider>,
+    usage_file: &crate::usage_file::UsageFileHandle,
+) {
+    usage_file.refresh_snapshot(codex);
+}
+
+struct CompletionGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl CompletionGuard {
+    fn new(completion: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(completion)))
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(completion) = self.0.take() {
+            completion();
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    struct UsageSnapshotBody {
+        #[pin]
+        inner: Body,
+        completion: Option<CompletionGuard>,
+    }
+}
+
+impl http_body::Body for UsageSnapshotBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let poll = this.inner.poll_frame(cx);
+        if let Poll::Ready(None) = poll {
+            this.completion.take();
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn write_usage_snapshot_on_completion(state: &AppState, response: Response) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(UsageSnapshotBody {
+            inner: body,
+            completion: Some(CompletionGuard::new({
+                let codex = Arc::clone(&state.codex);
+                let usage_file = Arc::clone(&state.usage_file);
+                move || refresh_usage_snapshot(codex, &usage_file)
+            })),
+        }),
+    )
 }
 
 pub(crate) async fn proxy_request(State(state): State<AppState>, request: Request) -> Response {
@@ -179,8 +264,9 @@ where
         {
             info!(codex_model = %model, "routing Messages request to Codex");
             let mut response = handle_codex(&state.codex, body, model, bypass_override).await;
+            capture_usage_snapshot(&state.codex, &state.usage_file);
             apply_rate_limit_headers(&state.rate_limits, &mut response);
-            return response;
+            return write_usage_snapshot_on_completion(state, response);
         }
     }
 
@@ -241,12 +327,73 @@ fn codex_message(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
-    use axum::{body::Body, http::HeaderValue};
+    use axum::{
+        body::{Body, to_bytes},
+        http::HeaderValue,
+    };
 
     use super::*;
     use crate::routing_config::parse_config;
+
+    #[tokio::test]
+    async fn completion_hook_runs_after_stream_completion() {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completion = Arc::clone(&completed);
+        let body = Body::new(UsageSnapshotBody {
+            inner: Body::from("stream"),
+            completion: Some(CompletionGuard::new(move || {
+                completion.store(true, Ordering::SeqCst);
+            })),
+        });
+
+        assert!(!completed.load(Ordering::SeqCst));
+        assert_eq!(to_bytes(body, 16).await.unwrap(), "stream");
+        assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn startup_disable_deletes_existing_usage_file() {
+        let directory =
+            std::env::temp_dir().join(format!("claude-codex-proxy-{}", uuid::Uuid::new_v4()));
+        let usage_path = directory.join("usage.json");
+        let routing_path = directory.join("routing.json");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&usage_path, b"stale").unwrap();
+        fs::write(&routing_path, br#"{"models":{},"usage_file":false}"#).unwrap();
+        let routing = RoutingConfig::load_from_path(routing_path).unwrap();
+
+        crate::usage_file::UsageFileHandle::for_path(
+            routing.routing().usage_file(),
+            usage_path.clone(),
+        );
+
+        assert!(!usage_path.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn queued_usage_file_updates_flush_before_assertion() {
+        let directory =
+            std::env::temp_dir().join(format!("claude-codex-proxy-{}", uuid::Uuid::new_v4()));
+        let usage_path = directory.join("usage.json");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&usage_path, b"stale").unwrap();
+        let writer = crate::usage_file::UsageFileHandle::for_path(true, usage_path.clone());
+
+        writer.set_enabled(false);
+        writer.flush();
+
+        assert!(!usage_path.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn messages_route_preserves_request_categories() {
