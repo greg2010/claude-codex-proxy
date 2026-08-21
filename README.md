@@ -1,8 +1,11 @@
 # claude-codex-proxy
 
-Local-only Anthropic Messages API proxy that transparently replaces Claude
-models with GPT-5.6 on the Codex backend. Claude Code keeps requesting its
-normal models; the proxy swaps them per family and forwards to Codex:
+Local-only Anthropic Messages API proxy that replaces selected Claude models
+with GPT models served via Codex, while everything else continues to Anthropic
+untouched. Claude Code keeps requesting its normal models; per-family routing
+decides which requests are rewritten for Codex and which relay to Anthropic,
+so a session can, for example, run sonnet and haiku traffic on GPT while opus
+stays on Anthropic. The built-in mapping:
 
 | Requested family | Sent to Codex |
 |---|---|
@@ -16,6 +19,25 @@ Messages requests relay to Anthropic as side queries, except explicit `gpt-*`
 model ids, which pass to Codex unchanged. Any other model (e.g. fable) and
 every other path relay to Anthropic with bodies unmodified; headers pass through
 minus hop-by-hop, with Host rewritten.
+
+## Routing configuration
+
+`routing.json` in the proxy config directory controls which Claude families use
+Codex. The directory is `CCP_CONFIG_DIR` when set, otherwise
+`XDG_CONFIG_HOME/claude-code-proxy`, otherwise `~/.config/claude-code-proxy`.
+
+```json
+{"models":{"sonnet":"gpt-5.6-terra","haiku":"anthropic"}}
+```
+
+`models` accepts only `opus`, `sonnet`, and `haiku`. Each value is an upstream
+allowlisted `gpt-*` model id or `"anthropic"`. Omitted tiers and `"anthropic"` relay to
+Anthropic. With no file, the built-in table above applies. The proxy reloads
+the file before each Messages request. Invalid updates retain the last valid
+mapping and are logged; deleting the file restores the built-in defaults.
+Models selected by this file bypass the upstream global Codex model override.
+Built-in defaults remain subject to `codex.model` or `CCP_CODEX_MODEL`.
+
 Codex responses carry the most recently relayed Anthropic rate-limit headers
 so the client's quota display stays populated during Codex traffic.
 

@@ -1,6 +1,7 @@
 mod idle;
 mod proxy;
 mod relay;
+mod routing_config;
 
 use std::{
     net::SocketAddr,
@@ -19,6 +20,7 @@ use tracing::info;
 use crate::{
     idle::{IdleTracker, shutdown_signal, track_idle},
     proxy::{AppState, proxy_request},
+    routing_config::RoutingConfig,
 };
 
 #[derive(Parser)]
@@ -77,6 +79,7 @@ async fn serve(port: u16, idle_timeout: Duration) -> anyhow::Result<()> {
         relay_client,
         Arc::new(CodexProvider::new()),
         Arc::new(Mutex::new(None)),
+        RoutingConfig::load()?,
     );
     let idle = IdleTracker::new();
     let app = Router::new()

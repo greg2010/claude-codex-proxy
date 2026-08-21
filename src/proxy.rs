@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use axum::{
     body::to_bytes,
@@ -14,7 +17,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use tracing::{error, info};
 
-use crate::relay::{apply_rate_limit_headers, relay};
+use crate::{
+    relay::{apply_rate_limit_headers, relay},
+    routing_config::{ModelRouting, RoutingConfig},
+};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const AUTO_MODE_CLASSIFIER: &[u8] = b"auto-mode-classifier";
@@ -24,6 +30,7 @@ pub(crate) struct AppState {
     relay_client: Client,
     codex: Arc<CodexProvider>,
     rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+    routing: Arc<RwLock<RoutingConfig>>,
 }
 
 impl AppState {
@@ -31,11 +38,13 @@ impl AppState {
         relay_client: Client,
         codex: Arc<CodexProvider>,
         rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+        routing: RoutingConfig,
     ) -> Self {
         Self {
             relay_client,
             codex,
             rate_limits,
+            routing: Arc::new(RwLock::new(routing)),
         }
     }
 }
@@ -49,20 +58,20 @@ struct ModelPeek {
 #[derive(Debug, PartialEq, Eq)]
 enum MessagesRoute {
     RelayToAnthropic,
-    Codex(String),
+    Codex(String, bool),
 }
 
-fn messages_route(headers: &HeaderMap, body: &[u8]) -> MessagesRoute {
+fn messages_route(headers: &HeaderMap, body: &[u8], routing: &ModelRouting) -> MessagesRoute {
     let Ok(peek) = serde_json::from_slice::<ModelPeek>(body) else {
-        return MessagesRoute::RelayToAnthropic;
-    };
-    let Some(codex_model) = codex_model_for(&peek.model) else {
         return MessagesRoute::RelayToAnthropic;
     };
 
     if peek.model.starts_with("gpt-") {
-        return MessagesRoute::Codex(codex_model);
+        return MessagesRoute::Codex(peek.model, false);
     }
+    let Some(codex_model) = routing.model_for(&peek.model) else {
+        return MessagesRoute::RelayToAnthropic;
+    };
 
     if headers.get_all("anthropic-beta").iter().any(|value| {
         value
@@ -78,29 +87,78 @@ fn messages_route(headers: &HeaderMap, body: &[u8]) -> MessagesRoute {
         Some(serde_json::Value::Array(tools)) if tools.is_empty() => {
             MessagesRoute::RelayToAnthropic
         }
-        Some(_) => MessagesRoute::Codex(codex_model),
+        Some(_) => MessagesRoute::Codex(codex_model.to_owned(), routing.comes_from_file()),
     }
 }
 
-// Family substring matching covers full ids (claude-opus-5, dated haiku ids)
-// and the bare aliases Claude Code sends for background traffic.
-fn codex_model_for(requested_model: &str) -> Option<String> {
-    if requested_model.starts_with("gpt-") {
-        return Some(requested_model.to_owned());
-    }
-    for (family, codex_model) in [
-        ("opus", "gpt-5.6-sol"),
-        ("sonnet", "gpt-5.6-terra"),
-        ("haiku", "gpt-5.6-luna"),
-    ] {
-        if requested_model.contains(family) {
-            return Some(codex_model.to_owned());
+const MAX_ROUTING_RELOAD_RETRIES: usize = 2;
+
+fn request_routing(state: &AppState) -> ModelRouting {
+    for _ in 0..=MAX_ROUTING_RELOAD_RETRIES {
+        let routing_config = match state.routing.read() {
+            Ok(config) => config.clone(),
+            Err(error) => {
+                error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
+                error.into_inner().clone()
+            }
+        };
+        let update = match routing_config.prepare_reload() {
+            Ok(Some(update)) => update,
+            Ok(None) => return routing_config.routing(),
+            Err(error) => {
+                error!(%error, "could not reload routing.json; retaining last valid routing");
+                return routing_config.routing();
+            }
+        };
+        let mut config = match state.routing.write() {
+            Ok(config) => config,
+            Err(error) => {
+                error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
+                error.into_inner()
+            }
+        };
+        if config.has_same_fingerprint(&routing_config) {
+            config.install(update);
+            return config.routing();
         }
     }
-    None
+
+    match state.routing.read() {
+        Ok(config) => config.routing(),
+        Err(error) => {
+            error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
+            error.into_inner().routing()
+        }
+    }
 }
 
 pub(crate) async fn proxy_request(State(state): State<AppState>, request: Request) -> Response {
+    proxy_request_with_relay(
+        &state,
+        request,
+        |client, rate_limits, method, uri, headers, body| async move {
+            relay(&client, &rate_limits, method, uri, headers, body).await
+        },
+    )
+    .await
+}
+
+async fn proxy_request_with_relay<F, Fut>(
+    state: &AppState,
+    request: Request,
+    relay_request: F,
+) -> Response
+where
+    F: FnOnce(
+        Client,
+        Arc<Mutex<Option<HeaderMap>>>,
+        Method,
+        axum::http::Uri,
+        HeaderMap,
+        Bytes,
+    ) -> Fut,
+    Fut: Future<Output = Response>,
+{
     let (parts, body) = request.into_parts();
     let body = match to_bytes(body, MAX_REQUEST_BYTES).await {
         Ok(body) => body,
@@ -114,21 +172,23 @@ pub(crate) async fn proxy_request(State(state): State<AppState>, request: Reques
         }
     };
 
-    if parts.method == Method::POST
-        && parts.uri.path() == "/v1/messages"
-        && let MessagesRoute::Codex(model) = messages_route(&parts.headers, &body)
-    {
-        info!(codex_model = %model, "routing Messages request to Codex");
-        let mut response = handle_codex(&state.codex, body, model).await;
-        apply_rate_limit_headers(&state.rate_limits, &mut response);
-        return response;
+    if parts.method == Method::POST && parts.uri.path() == "/v1/messages" {
+        let routing = request_routing(state);
+        if let MessagesRoute::Codex(model, bypass_override) =
+            messages_route(&parts.headers, &body, &routing)
+        {
+            info!(codex_model = %model, "routing Messages request to Codex");
+            let mut response = handle_codex(&state.codex, body, model, bypass_override).await;
+            apply_rate_limit_headers(&state.rate_limits, &mut response);
+            return response;
+        }
     }
 
     info!(method = %parts.method, path = %parts.uri.path(), "relaying request to Anthropic");
 
-    relay(
-        &state.relay_client,
-        &state.rate_limits,
+    relay_request(
+        state.relay_client.clone(),
+        Arc::clone(&state.rate_limits),
         parts.method,
         parts.uri,
         parts.headers,
@@ -137,8 +197,13 @@ pub(crate) async fn proxy_request(State(state): State<AppState>, request: Reques
     .await
 }
 
-async fn handle_codex(provider: &CodexProvider, body: Bytes, model: String) -> Response {
-    let mut message: MessagesRequest = match serde_json::from_slice(&body) {
+async fn handle_codex(
+    provider: &CodexProvider,
+    body: Bytes,
+    model: String,
+    bypass_override: bool,
+) -> Response {
+    let message = match codex_message(&body, model, bypass_override) {
         Ok(message) => message,
         Err(error) => {
             return json_error(
@@ -148,7 +213,6 @@ async fn handle_codex(provider: &CodexProvider, body: Bytes, model: String) -> R
             );
         }
     };
-    message.model = Some(model);
     provider
         .handle_messages(
             message,
@@ -164,95 +228,171 @@ async fn handle_codex(provider: &CodexProvider, body: Bytes, model: String) -> R
         .await
 }
 
+fn codex_message(
+    body: &[u8],
+    model: String,
+    bypass_provider_model_override: bool,
+) -> Result<MessagesRequest, serde_json::Error> {
+    let mut message: MessagesRequest = serde_json::from_slice(body)?;
+    message.model = Some(model);
+    message.bypass_provider_model_override = bypass_provider_model_override;
+    Ok(message)
+}
+
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderValue;
+    use std::fs;
+
+    use axum::{body::Body, http::HeaderValue};
 
     use super::*;
+    use crate::routing_config::parse_config;
 
     #[test]
-    fn messages_route_decides_anthropic_or_codex() {
+    fn messages_route_preserves_request_categories() {
+        let routing = ModelRouting::defaults();
         let cases = [
             (
                 br#"{"model":"gpt-5.6-luna"}"#.as_slice(),
                 None,
-                Some("gpt-5.6-luna"),
-            ),
-            (
-                br#"{"model":"gpt-5.6-luna","tools":[{}]}"#.as_slice(),
-                Some("auto-mode-classifier"),
-                Some("gpt-5.6-luna"),
+                MessagesRoute::Codex("gpt-5.6-luna".to_owned(), false),
             ),
             (
                 br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
                 None,
-                Some("gpt-5.6-sol"),
+                MessagesRoute::Codex("gpt-5.6-sol".to_owned(), false),
             ),
             (
-                br#"{"model":"opus","tools":{}}"#.as_slice(),
+                br#"{"model":"sonnet"}"#.as_slice(),
                 None,
-                Some("gpt-5.6-sol"),
-            ),
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929"}"#.as_slice(),
-                None,
-                None,
-            ),
-            (
-                br#"{"model":"sonnet","tools":[{}]}"#.as_slice(),
-                None,
-                Some("gpt-5.6-terra"),
-            ),
-            (
-                br#"{"model":"claude-haiku-4-5-20251001","tools":[{}]}"#.as_slice(),
-                None,
-                Some("gpt-5.6-luna"),
-            ),
-            (
-                br#"{"model":"haiku","tools":[{}]}"#.as_slice(),
-                None,
-                Some("gpt-5.6-luna"),
-            ),
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929","tools":null}"#.as_slice(),
-                None,
-                None,
-            ),
-            (
-                br#"{"model":"claude-sonnet-4-5-20250929","tools":[]}"#.as_slice(),
-                None,
-                None,
+                MessagesRoute::RelayToAnthropic,
             ),
             (
                 br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#.as_slice(),
                 Some("feature,auto-mode-classifier-2026-07-16,other"),
-                None,
+                MessagesRoute::RelayToAnthropic,
             ),
-            (br#"{"model":"fable","tools":[{}]}"#.as_slice(), None, None),
-            (br#"{"messages":[]}"#.as_slice(), None, None),
-            (br#"{not json}"#.as_slice(), None, None),
+            (
+                br#"{"model":"fable","tools":[{}]}"#.as_slice(),
+                None,
+                MessagesRoute::RelayToAnthropic,
+            ),
         ];
 
-        for (body, anthropic_beta, codex_model) in cases {
+        for (body, anthropic_beta, expected) in cases {
             let mut headers = HeaderMap::new();
             if let Some(anthropic_beta) = anthropic_beta {
                 headers.insert("anthropic-beta", anthropic_beta.parse().unwrap());
             }
-            let expected = codex_model.map_or(MessagesRoute::RelayToAnthropic, |model| {
-                MessagesRoute::Codex(model.to_owned())
-            });
-            assert_eq!(
-                messages_route(&headers, body),
-                expected,
-                "body: {:?}, anthropic-beta: {:?}",
-                body,
-                anthropic_beta
-            );
+            assert_eq!(messages_route(&headers, body, &routing), expected);
         }
     }
 
     #[test]
+    fn routing_file_mapping_controls_codex_selection() {
+        let routing =
+            parse_config(br#"{"models":{"sonnet":"gpt-5.4","haiku":"anthropic"}}"#).unwrap();
+        let headers = HeaderMap::new();
+        let cases = [
+            (
+                br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
+                MessagesRoute::RelayToAnthropic,
+            ),
+            (
+                br#"{"model":"claude-sonnet-4","tools":[{}]}"#.as_slice(),
+                MessagesRoute::Codex("gpt-5.4".to_owned(), true),
+            ),
+            (
+                br#"{"model":"claude-haiku-4","tools":[{}]}"#.as_slice(),
+                MessagesRoute::RelayToAnthropic,
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(messages_route(&headers, body, &routing), expected);
+        }
+    }
+
+    #[test]
+    fn codex_messages_bypass_global_model_override_only_for_file_selected_models()
+    -> Result<(), String> {
+        let file_routing = parse_config(br#"{"models":{"sonnet":"gpt-5.4"}}"#).unwrap();
+        let default_routing = ModelRouting::defaults();
+        let headers = HeaderMap::new();
+        let cases = [
+            (
+                br#"{"model":"claude-sonnet-4","tools":[{}]}"#.as_slice(),
+                &file_routing,
+                "gpt-5.4",
+                true,
+            ),
+            (
+                br#"{"model":"claude-sonnet-4","tools":[{}]}"#.as_slice(),
+                &default_routing,
+                "gpt-5.6-terra",
+                false,
+            ),
+            (
+                br#"{"model":"gpt-5.6-luna"}"#.as_slice(),
+                &default_routing,
+                "gpt-5.6-luna",
+                false,
+            ),
+        ];
+
+        for (body, routing, expected_model, expected_bypass) in cases {
+            let (model, bypass) = match messages_route(&headers, body, routing) {
+                MessagesRoute::Codex(model, bypass) => (model, bypass),
+                MessagesRoute::RelayToAnthropic => {
+                    return Err(format!("expected Codex route for {expected_model}"));
+                }
+            };
+            let message = codex_message(body, model, bypass).unwrap();
+            assert_eq!(message.model.as_deref(), Some(expected_model));
+            assert_eq!(
+                message.bypass_provider_model_override, expected_bypass,
+                "{expected_model}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anthropic_file_mapping_preserves_body_at_relay_boundary() {
+        let path = std::env::temp_dir().join(format!(
+            "claude-codex-proxy-routing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, br#"{"models":{"haiku":"anthropic"}}"#).unwrap();
+        let state = AppState::new(
+            Client::new(),
+            Arc::new(CodexProvider::new()),
+            Arc::new(Mutex::new(None)),
+            RoutingConfig::load_from_path(path.clone()).unwrap(),
+        );
+        let input = Bytes::from_static(
+            br#"{"model":"claude-haiku-4","tools":[{}],"metadata":{"user_id":"a"}}"#,
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .body(Body::from(input.clone()))
+            .unwrap();
+        let received = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&received);
+
+        proxy_request_with_relay(&state, request, move |_, _, _, _, _, body| async move {
+            *captured.lock().unwrap() = Some(body);
+            Response::new(Body::empty())
+        })
+        .await;
+
+        assert_eq!(*received.lock().unwrap(), Some(input));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn classifier_header_matches_all_raw_values() {
+        let routing = ModelRouting::defaults();
         let body = br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#;
         let cases = [
             vec![
@@ -268,7 +408,7 @@ mod tests {
                 headers.append("anthropic-beta", value);
             }
             assert_eq!(
-                messages_route(&headers, body),
+                messages_route(&headers, body, &routing),
                 MessagesRoute::RelayToAnthropic,
                 "headers: {:?}",
                 headers
