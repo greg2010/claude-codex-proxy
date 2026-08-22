@@ -1,10 +1,10 @@
 # Maintainer: Grigory Romodanovskiy
 pkgname=claude-codex-proxy-git
-pkgver=r1.55b595f
+pkgver=r7.b8564ee
 pkgrel=1
 pkgdesc='Local Anthropic relay that replaces Claude models with GPT-5.6 via Codex'
 arch=('x86_64')
-url=''
+url='https://github.com/greg2010/claude-codex-proxy'
 license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo' 'git')
@@ -45,4 +45,5 @@ package() {
   install -Dm755 'scripts/claudex' "$pkgdir/usr/bin/claudex"
   install -Dm644 'packaging/arch/claude-codex-proxy.socket' "$pkgdir/usr/lib/systemd/user/claude-codex-proxy.socket"
   install -Dm644 'packaging/arch/claude-codex-proxy.service' "$pkgdir/usr/lib/systemd/user/claude-codex-proxy.service"
+  install -Dm644 'LICENSE' "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
