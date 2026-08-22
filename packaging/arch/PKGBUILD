@@ -2,7 +2,7 @@
 pkgname=claude-codex-proxy-git
 pkgver=r7.b8564ee
 pkgrel=1
-pkgdesc='Local Anthropic relay that replaces Claude models with GPT-5.6 via Codex'
+pkgdesc='Local Anthropic relay that replaces Claude models with GPT models via Codex'
 arch=('x86_64')
 url='https://github.com/greg2010/claude-codex-proxy'
 license=('MIT')

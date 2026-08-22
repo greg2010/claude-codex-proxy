@@ -25,7 +25,7 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(about = "Local Anthropic relay that replaces Claude models with GPT-5.6 via Codex")]
+#[command(about = "Local Anthropic relay that replaces Claude models with GPT models via Codex")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
