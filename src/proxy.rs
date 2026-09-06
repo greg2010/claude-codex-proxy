@@ -1,7 +1,7 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -20,8 +20,11 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
+    accounts::{AccountManager, SelectedAccount},
+    file_watch::SharedWatchedFile,
     relay::{apply_rate_limit_headers, relay},
     routing_config::{ModelRouting, RoutingConfig},
+    usage_file::UsageFileHandle,
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -30,26 +33,65 @@ const AUTO_MODE_CLASSIFIER: &[u8] = b"auto-mode-classifier";
 #[derive(Clone)]
 pub(crate) struct AppState {
     relay_client: Client,
-    codex: Arc<CodexProvider>,
+    accounts: Arc<AccountManager>,
     rate_limits: Arc<Mutex<Option<HeaderMap>>>,
-    routing: Arc<RwLock<RoutingConfig>>,
-    usage_file: Arc<crate::usage_file::UsageFileHandle>,
+    routing: Arc<SharedWatchedFile<ModelRouting>>,
+    usage_file: Arc<UsageFileHandle>,
 }
 
 impl AppState {
     pub(crate) fn new(
         relay_client: Client,
-        codex: Arc<CodexProvider>,
+        accounts: Arc<AccountManager>,
         rate_limits: Arc<Mutex<Option<HeaderMap>>>,
         routing: RoutingConfig,
     ) -> Self {
-        let usage_file_enabled = routing.routing().usage_file();
+        Self::with_usage_file(
+            relay_client,
+            accounts,
+            rate_limits,
+            routing,
+            UsageFileHandle::new,
+        )
+    }
+
+    /// Builds the state a test drives, with the sidecar confined to `usage_path`.
+    ///
+    /// The routing configuration still decides whether the sidecar is enabled, so a test observes
+    /// the same startup reconciliation the served state performs.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        accounts: Arc<AccountManager>,
+        routing: RoutingConfig,
+        usage_path: std::path::PathBuf,
+    ) -> Self {
+        Self::with_usage_file(
+            Client::new(),
+            accounts,
+            Arc::new(Mutex::new(None)),
+            routing,
+            |enabled| UsageFileHandle::for_path(enabled, usage_path),
+        )
+    }
+
+    /// Starts the sidecar writer with the setting the routing configuration carries.
+    ///
+    /// The handle is built by the caller because a test confines the sidecar to its own path while
+    /// the served state uses the configured runtime directory.
+    fn with_usage_file(
+        relay_client: Client,
+        accounts: Arc<AccountManager>,
+        rate_limits: Arc<Mutex<Option<HeaderMap>>>,
+        routing: RoutingConfig,
+        usage_file: impl FnOnce(bool) -> UsageFileHandle,
+    ) -> Self {
+        let usage_file = usage_file(routing.value().usage_file());
         Self {
             relay_client,
-            codex,
+            accounts,
             rate_limits,
-            routing: Arc::new(RwLock::new(routing)),
-            usage_file: Arc::new(crate::usage_file::UsageFileHandle::new(usage_file_enabled)),
+            routing: Arc::new(SharedWatchedFile::new(routing)),
+            usage_file: Arc::new(usage_file),
         }
     }
 }
@@ -96,61 +138,16 @@ fn messages_route(headers: &HeaderMap, body: &[u8], routing: &ModelRouting) -> M
     }
 }
 
-const MAX_ROUTING_RELOAD_RETRIES: usize = 2;
-
 fn request_routing(state: &AppState) -> ModelRouting {
-    for _ in 0..=MAX_ROUTING_RELOAD_RETRIES {
-        let routing_config = match state.routing.read() {
-            Ok(config) => config.clone(),
-            Err(error) => {
-                error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
-                error.into_inner().clone()
-            }
-        };
-        let update = match routing_config.prepare_reload() {
-            Ok(Some(update)) => update,
-            Ok(None) => return routing_config.routing(),
-            Err(error) => {
-                error!(%error, "could not reload routing.json; retaining last valid routing");
-                return routing_config.routing();
-            }
-        };
-        let mut config = match state.routing.write() {
-            Ok(config) => config,
-            Err(error) => {
-                error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
-                error.into_inner()
-            }
-        };
-        if config.has_same_fingerprint(&routing_config) {
-            let usage_file_enabled = config.routing().usage_file();
-            config.install(update);
-            let routing = config.routing();
-            if routing.usage_file() != usage_file_enabled {
-                state.usage_file.set_enabled(routing.usage_file());
-            }
-            return routing;
-        }
+    let reload = state.routing.reload();
+    // `reload` holds no routing lock once it returns, so recording the transition, and the
+    // sidecar deletion a disable triggers on the writer thread, never run under that lock.
+    if let Some(sequence) = reload.installed() {
+        state
+            .usage_file
+            .set_enabled(sequence, reload.value().usage_file());
     }
-
-    match state.routing.read() {
-        Ok(config) => config.routing(),
-        Err(error) => {
-            error!(%error, "routing configuration lock is poisoned; recovering last valid routing");
-            error.into_inner().routing()
-        }
-    }
-}
-
-fn capture_usage_snapshot(codex: &CodexProvider, usage_file: &crate::usage_file::UsageFileHandle) {
-    usage_file.capture_snapshot(codex);
-}
-
-fn refresh_usage_snapshot(
-    codex: Arc<CodexProvider>,
-    usage_file: &crate::usage_file::UsageFileHandle,
-) {
-    usage_file.refresh_snapshot(codex);
+    reload.into_value()
 }
 
 struct CompletionGuard(Option<Box<dyn FnOnce() + Send>>);
@@ -202,16 +199,21 @@ impl http_body::Body for UsageSnapshotBody {
     }
 }
 
-fn write_usage_snapshot_on_completion(state: &AppState, response: Response) -> Response {
+fn write_usage_snapshot_on_completion(
+    state: &AppState,
+    response: Response,
+    selected: SelectedAccount,
+) -> Response {
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,
         Body::new(UsageSnapshotBody {
             inner: body,
             completion: Some(CompletionGuard::new({
-                let codex = Arc::clone(&state.codex);
                 let usage_file = Arc::clone(&state.usage_file);
-                move || refresh_usage_snapshot(codex, &usage_file)
+                move || {
+                    usage_file.refresh_snapshot(selected.alias(), Arc::clone(selected.provider()))
+                }
             })),
         }),
     )
@@ -262,11 +264,33 @@ where
         if let MessagesRoute::Codex(model, bypass_override) =
             messages_route(&parts.headers, &body, &routing)
         {
+            let selected = state.accounts.resolve_selected();
+            let status = match selected.provider().auth_status() {
+                Ok(status) => status,
+                Err(error) => {
+                    error!(alias = %selected.alias().as_str(), %error, "could not read Codex credentials");
+                    None
+                }
+            };
+            if status.is_none() {
+                return json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    format!(
+                        "Codex account \"{}\" has no valid credentials; run `claude-codex-proxy login {}`",
+                        selected.alias().as_str(),
+                        selected.alias().as_str()
+                    ),
+                );
+            }
             info!(codex_model = %model, "routing Messages request to Codex");
-            let mut response = handle_codex(&state.codex, body, model, bypass_override).await;
-            capture_usage_snapshot(&state.codex, &state.usage_file);
+            let mut response =
+                handle_codex(selected.provider(), body, model, bypass_override).await;
+            state
+                .usage_file
+                .capture_snapshot(selected.alias(), selected.provider());
             apply_rate_limit_headers(&state.rate_limits, &mut response);
-            return write_usage_snapshot_on_completion(state, response);
+            return write_usage_snapshot_on_completion(state, response, selected);
         }
     }
 
@@ -341,7 +365,17 @@ mod tests {
     };
 
     use super::*;
-    use crate::routing_config::parse_config;
+    use crate::{
+        accounts::test_default_auth_file, routing_config::parse_config, test_support::test_dir,
+    };
+
+    fn test_accounts(config_dir: &std::path::Path) -> Arc<AccountManager> {
+        Arc::new(
+            AccountManager::load(config_dir.to_path_buf())
+                .unwrap()
+                .with_default_auth_file(test_default_auth_file(config_dir)),
+        )
+    }
 
     #[tokio::test]
     async fn completion_hook_runs_after_stream_completion() {
@@ -361,38 +395,65 @@ mod tests {
 
     #[test]
     fn startup_disable_deletes_existing_usage_file() {
-        let directory =
-            std::env::temp_dir().join(format!("claude-codex-proxy-{}", uuid::Uuid::new_v4()));
+        let directory = test_dir();
         let usage_path = directory.join("usage.json");
         let routing_path = directory.join("routing.json");
-        fs::create_dir_all(&directory).unwrap();
         fs::write(&usage_path, b"stale").unwrap();
         fs::write(&routing_path, br#"{"models":{},"usage_file":false}"#).unwrap();
         let routing = RoutingConfig::load_from_path(routing_path).unwrap();
 
-        crate::usage_file::UsageFileHandle::for_path(
-            routing.routing().usage_file(),
-            usage_path.clone(),
-        );
+        AppState::for_test(test_accounts(&directory), routing, usage_path.clone());
 
         assert!(!usage_path.exists());
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn queued_usage_file_updates_flush_before_assertion() {
-        let directory =
-            std::env::temp_dir().join(format!("claude-codex-proxy-{}", uuid::Uuid::new_v4()));
+        let directory = test_dir();
         let usage_path = directory.join("usage.json");
-        fs::create_dir_all(&directory).unwrap();
         fs::write(&usage_path, b"stale").unwrap();
-        let writer = crate::usage_file::UsageFileHandle::for_path(true, usage_path.clone());
+        let writer = UsageFileHandle::for_path(true, usage_path.clone());
 
-        writer.set_enabled(false);
+        writer.set_enabled(1, false);
         writer.flush();
 
         assert!(!usage_path.exists());
-        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn routing_reload_disables_the_sidecar_without_holding_the_routing_lock() {
+        let directory = test_dir();
+        let usage_path = directory.join("usage.json");
+        let routing_path = directory.join("routing.json");
+        fs::write(&routing_path, br#"{"models":{},"usage_file":true}"#).unwrap();
+        let state = AppState::for_test(
+            test_accounts(&directory.join("config")),
+            RoutingConfig::load_from_path(routing_path.clone()).unwrap(),
+            usage_path.clone(),
+        );
+        state.usage_file.record_snapshot(
+            &crate::accounts::AccountAlias::default_account(),
+            claude_code_proxy::providers::codex::RateLimitSnapshot {
+                allowed: Some(true),
+                limit_reached: None,
+                primary: None,
+                secondary: None,
+                has_credits: None,
+                unlimited: None,
+                balance: None,
+                captured_at: 1,
+            },
+        );
+        state.usage_file.flush();
+        assert!(usage_path.exists());
+
+        fs::write(&routing_path, br#"{"models":{},"usage_file":false}"#).unwrap();
+        let routing = request_routing(&state);
+        state.usage_file.flush();
+
+        assert!(!routing.usage_file());
+        assert!(!usage_path.exists());
+        assert!(state.routing.snapshot().value().comes_from_file());
     }
 
     #[test]
@@ -505,16 +566,13 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_file_mapping_preserves_body_at_relay_boundary() {
-        let path = std::env::temp_dir().join(format!(
-            "claude-codex-proxy-routing-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory = test_dir();
+        let path = directory.join("routing.json");
         fs::write(&path, br#"{"models":{"haiku":"anthropic"}}"#).unwrap();
-        let state = AppState::new(
-            Client::new(),
-            Arc::new(CodexProvider::new()),
-            Arc::new(Mutex::new(None)),
+        let state = AppState::for_test(
+            test_accounts(&directory.join("config")),
             RoutingConfig::load_from_path(path.clone()).unwrap(),
+            directory.join("usage.json"),
         );
         let input = Bytes::from_static(
             br#"{"model":"claude-haiku-4","tools":[{}],"metadata":{"user_id":"a"}}"#,
@@ -534,7 +592,117 @@ mod tests {
         .await;
 
         assert_eq!(*received.lock().unwrap(), Some(input));
-        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn relayed_requests_resolve_no_codex_account() {
+        let root = test_dir();
+        let routing_path = root.join("routing.json");
+        fs::write(&routing_path, br#"{"models":{"haiku":"anthropic"}}"#).unwrap();
+        fs::create_dir_all(root.join("codex")).unwrap();
+        fs::write(root.join("codex/active-account"), b"work\n").unwrap();
+        let accounts = test_accounts(&root);
+        let state = AppState::for_test(
+            Arc::clone(&accounts),
+            RoutingConfig::load_from_path(routing_path).unwrap(),
+            root.join("usage.json"),
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .body(Body::from(r#"{"model":"claude-haiku-4","tools":[{}]}"#))
+            .unwrap();
+        let relayed = Arc::new(AtomicBool::new(false));
+        let relaying = Arc::clone(&relayed);
+
+        assert_eq!(accounts.cached_provider_count(), 0);
+        proxy_request_with_relay(&state, request, move |_, _, _, _, _, _| async move {
+            relaying.store(true, Ordering::SeqCst);
+            Response::new(Body::empty())
+        })
+        .await;
+
+        assert!(relayed.load(Ordering::SeqCst));
+        // Resolving an account always caches its provider, so an empty cache is proof that the
+        // relay path read neither the active selection nor any credential.
+        assert_eq!(accounts.cached_provider_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn completion_usage_is_attributed_to_the_alias_bound_at_request_time() {
+        let root = test_dir();
+        fs::create_dir_all(root.join("codex/accounts")).unwrap();
+        fs::write(
+            root.join("codex/accounts/work.json"),
+            br#"{"access":"a","refresh":"r","expires":4102444800000,"accountId":"acc"}"#,
+        )
+        .unwrap();
+        let active = root.join("codex/active-account");
+        fs::write(&active, b"work\n").unwrap();
+        let routing_path = root.join("routing.json");
+        fs::write(&routing_path, br#"{"models":{}}"#).unwrap();
+        let state = AppState::for_test(
+            test_accounts(&root),
+            RoutingConfig::load_from_path(routing_path).unwrap(),
+            root.join("usage.json"),
+        );
+        // The Codex route accepts this body and the Messages schema rejects it, so the request
+        // reaches the completion guard without contacting an upstream service.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .body(Body::from(r#"{"model":"gpt-5.6-luna","messages":5}"#))
+            .unwrap();
+
+        let response = proxy_request_with_relay(&state, request, |_, _, _, _, _, _| async {
+            Response::new(Body::empty())
+        })
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(state.usage_file.refreshed_aliases().is_empty());
+
+        // The watched file observes this switch, so an attribution that resolved the alias at
+        // completion would record the new account.
+        fs::write(&active, b"later-account\n").unwrap();
+        to_bytes(response.into_body(), 4096).await.unwrap();
+
+        assert_eq!(state.usage_file.refreshed_aliases(), ["work"]);
+    }
+
+    #[tokio::test]
+    async fn credential_less_codex_route_returns_the_exact_401_body() {
+        let root = test_dir();
+        fs::create_dir_all(root.join("codex")).unwrap();
+        fs::write(root.join("codex/active-account"), b"work\n").unwrap();
+        let routing_path = root.join("routing.json");
+        fs::write(&routing_path, br#"{"models":{}}"#).unwrap();
+        let state = AppState::for_test(
+            test_accounts(&root),
+            RoutingConfig::load_from_path(routing_path).unwrap(),
+            root.join("usage.json"),
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .body(Body::from(r#"{"model":"gpt-5.6-luna"}"#))
+            .unwrap();
+
+        let response = proxy_request_with_relay(&state, request, |_, _, _, _, _, _| async {
+            Response::new(Body::empty())
+        })
+        .await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            body.as_ref(),
+            br#"{"type":"error","error":{"type":"authentication_error","message":"Codex account \"work\" has no valid credentials; run `claude-codex-proxy login work`"}}"#
+        );
     }
 
     #[test]
