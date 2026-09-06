@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Launch Claude Code through the local claude-codex-proxy: run Codex login on
-# first use, start the socket-activated proxy, then exec claude.
+# Launch Claude Code through the local claude-codex-proxy: preflight the selected
+# Codex account, start the socket-activated proxy, then exec claude.
 set -euo pipefail
 
-auth_file="${CCP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy}/codex/auth.json"
-if [[ ! -s "$auth_file" ]]; then
-  printf 'No Codex credentials at %s; starting login.\n' "$auth_file" >&2
-  claude-codex-proxy login
-fi
+claude-codex-proxy status --quiet || claude-codex-proxy login --active
 
 if ! systemctl --user start claude-codex-proxy.socket 2>/dev/null; then
   printf 'warning: could not start claude-codex-proxy.socket; checking for a manually started proxy\n' >&2

@@ -23,8 +23,11 @@ minus hop-by-hop, with Host rewritten.
 ## Routing configuration
 
 `routing.json` in the proxy config directory controls which Claude families use
-Codex. The directory is `CCP_CONFIG_DIR` when set, otherwise
-`XDG_CONFIG_HOME/claude-code-proxy`, otherwise `~/.config/claude-code-proxy`.
+Codex. The config directory uses the resolution supplied by upstream, the same
+on Linux and macOS: `CCP_CONFIG_DIR`, then `$XDG_CONFIG_HOME/claude-code-proxy`,
+then `$HOME/.config/claude-code-proxy`.
+
+The same directory contains Codex credentials and the active-account file.
 
 ```json
 {"models":{"sonnet":"gpt-5.6-terra","haiku":"anthropic"}}
@@ -40,18 +43,21 @@ Built-in defaults remain subject to `codex.model` or `CCP_CODEX_MODEL`.
 
 ## Codex usage sidecar
 
-After each Codex-handled Messages request, the proxy writes Codex subscription
-usage for statusline consumers to `$XDG_RUNTIME_DIR/claude-codex-proxy/usage.json`.
-Without `XDG_RUNTIME_DIR`, it uses `/tmp/claude-codex-proxy-<uid>.json`.
-The file is private and atomically replaced.
+After each Codex-handled Messages request, the proxy merges Codex subscription
+usage into the alias-keyed sidecar at
+`$XDG_RUNTIME_DIR/claude-codex-proxy/usage.json`. Without a valid absolute
+`XDG_RUNTIME_DIR`, it uses `/tmp/claude-codex-proxy-<uid>.json`. Entries are
+attributed to the selected alias and serialized in deterministic
+lexicographic key order. The file is private and atomically replaced.
 
 ```json
-{"windows":[{"label":"5h","used_percentage":42.0,"resets_at":1755763200,"window_minutes":300}],"credits":{"has_credits":true,"balance":12.5},"limit_reached":false,"captured_at":1755760000}
+{"default":{"windows":[{"label":"5h","used_percentage":42.0,"resets_at":1755763200,"window_minutes":300}],"credits":{"has_credits":true,"balance":12.5},"limit_reached":false,"captured_at":1755760000}}
 ```
 
+Each alias retains its latest usage entry when another alias is updated.
 `windows` can also use `"weekly"`, `<minutes>m`, or `"unknown"` labels. Add
-`"usage_file": false` at the top level of `routing.json` to disable writing
-and remove the existing sidecar. The key defaults to `true` when omitted or
+`"usage_file": false` at the top level of `routing.json` to disable writing and
+delete the entire existing sidecar. The key defaults to `true` when omitted or
 when `routing.json` is absent.
 
 Codex responses carry the most recently relayed Anthropic rate-limit headers
@@ -84,16 +90,42 @@ available without running `claudex` first.
 claudex [claude arguments...]
 ```
 
-`claudex` runs Codex login on first use, starts the socket-activated proxy,
+`claudex` checks the selected account with `status --quiet`, logs in to that
+account with `login --active` when needed, starts the socket-activated proxy,
 sets `ANTHROPIC_BASE_URL`, and executes `claude`. Concurrent invocations are
 fine; they share one proxy. The proxy exits after 15 idle minutes
 (`--idle-timeout` seconds, 0 disables) and systemd restarts it on the next
 connection.
 
+### Account operations
+
+```sh
+claude-codex-proxy login [ALIAS]
+claude-codex-proxy login --active
+claude-codex-proxy use ALIAS
+claude-codex-proxy accounts
+claude-codex-proxy status [--quiet]
+```
+
+Aliases match lowercase `[a-z0-9][a-z0-9_-]{0,31}`. `default` is reserved and
+maps to `codex/auth.json`; named accounts use `codex/accounts/<alias>.json`.
+The active-account file is `codex/active-account` and contains `<alias>\n`.
+When it is missing, `default` is active. Login authenticates the selected or
+specified alias without changing selection. `use` validates stored credentials
+without refreshing them, then switches the active alias atomically. `accounts`
+lists valid stored aliases and the active alias. `status` reports the selected
+alias and non-secret auth metadata without network access. `status --quiet`
+writes no output and is the stable exit-code-only interface for scripts.
+
+The active-account file is reloaded while the proxy serves requests. A malformed
+or unreadable update is logged and the last valid selection remains active.
+Deleting the file selects `default` for the next Codex account resolution.
+
 Manual operation:
 
 ```sh
-claude-codex-proxy login
+claude-codex-proxy status
+claude-codex-proxy login --active
 claude-codex-proxy serve --port 8787
 ```
 
@@ -105,10 +137,14 @@ manual runs need it exported.
 ## Security
 
 Binds `127.0.0.1` only. Anthropic credentials pass through untouched and are
-never stored; the Codex path never carries them. Codex OAuth tokens live at
-`~/.config/claude-code-proxy/codex/auth.json` (managed by the upstream
-`claude-code-proxy` crate). Using ChatGPT subscription auth outside Codex CLI
-is against OpenAI ToS.
+never stored; the Codex path never carries them. The selected Codex account's
+OAuth tokens are stored in the config directory at `codex/auth.json` for
+`default` (on macOS without `CCP_CONFIG_DIR`, `default` always saves to the
+file and reads the Keychain when the file has no credential), or
+`codex/accounts/<alias>.json` for a named account. The active
+selection is stored in `codex/active-account`; these files are managed by the
+proxy and upstream `claude-code-proxy` crate. Using ChatGPT subscription auth
+outside Codex CLI is against OpenAI ToS.
 
 ## Development
 
