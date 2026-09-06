@@ -323,7 +323,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "claude-code-proxy"
 version = "0.1.35"
-source = "git+https://github.com/greg2010/claude-code-proxy?rev=f587fef#f587fef5b6e63f2ff6528a066368ca1f8bd67df7"
+source = "git+https://github.com/greg2010/claude-code-proxy?rev=ce098a5#ce098a504f6c38757e4d6afc4f88f3f31b0b8233"
 dependencies = [
  "anyhow",
  "async-trait",

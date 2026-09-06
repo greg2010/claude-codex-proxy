@@ -468,7 +468,7 @@ mod tests {
             (
                 br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
                 None,
-                MessagesRoute::Codex("gpt-5.6-sol".to_owned(), false),
+                MessagesRoute::Codex("gpt-6-astra".to_owned(), false),
             ),
             (
                 br#"{"model":"sonnet"}"#.as_slice(),

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::file_watch::{WatchedFile, WatchedValue};
 
 const DEFAULT_MODELS: [(Tier, &str); 3] = [
-    (Tier::Opus, "gpt-5.6-sol"),
+    (Tier::Opus, "gpt-6-astra"),
     (Tier::Sonnet, "gpt-5.6-terra"),
     (Tier::Haiku, "gpt-5.6-luna"),
 ];
@@ -166,7 +166,7 @@ mod tests {
             (
                 "claude-opus-5",
                 defaults.model_for("claude-opus-5"),
-                Some("gpt-5.6-sol"),
+                Some("gpt-6-astra"),
             ),
             ("claude-opus-5", configured.model_for("claude-opus-5"), None),
             (

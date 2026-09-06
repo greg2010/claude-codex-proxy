@@ -9,7 +9,7 @@ stays on Anthropic. The built-in mapping:
 
 | Requested family | Sent to Codex |
 |---|---|
-| opus | `gpt-5.6-sol` |
+| opus | `gpt-6-astra` |
 | sonnet | `gpt-5.6-terra` |
 | haiku | `gpt-5.6-luna` |
 
