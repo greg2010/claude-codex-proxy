@@ -1,6 +1,7 @@
 mod accounts;
 mod file_watch;
 mod idle;
+mod private_file;
 mod proxy;
 mod relay;
 mod routing_config;
@@ -26,6 +27,7 @@ use crate::{
     accounts::{AccountAlias, AccountManager},
     idle::{IdleTracker, shutdown_signal, track_idle},
     proxy::{AppState, proxy_request},
+    routing_config::RoutingTable,
 };
 
 #[derive(Parser)]
@@ -66,6 +68,21 @@ enum Command {
         #[arg(long)]
         quiet: bool,
     },
+    /// Switch every Claude family between Codex and Anthropic.
+    Routing {
+        #[command(subcommand)]
+        action: RoutingAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoutingAction {
+    /// Route opus, sonnet, and haiku to their built-in Codex models.
+    On,
+    /// Relay every family to Anthropic.
+    Off,
+    /// Print the mapping in effect.
+    Status,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -131,6 +148,19 @@ fn main() -> anyhow::Result<()> {
             }
             let (alias, status) = status_result(&AccountManager::load(config_dir())?)?;
             report_status(&alias, status.as_ref())
+        }
+        Command::Routing { action } => {
+            let path = routing_config::path(&config_dir());
+            let table = match action {
+                RoutingAction::On => Some(RoutingTable::Gpt),
+                RoutingAction::Off => Some(RoutingTable::Anthropic),
+                RoutingAction::Status => None,
+            };
+            if let Some(table) = table {
+                routing_config::write_table(&path, table)?;
+            }
+            println!("{}", routing_config::describe(&path)?);
+            Ok(())
         }
         Command::Serve { port, idle_timeout } => {
             let manager = AccountManager::load(config_dir())?;

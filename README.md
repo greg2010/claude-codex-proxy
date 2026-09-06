@@ -97,6 +97,15 @@ fine; they share one proxy. The proxy exits after 15 idle minutes
 (`--idle-timeout` seconds, 0 disables) and systemd restarts it on the next
 connection.
 
+```sh
+claude-codex-proxy routing on|off|status
+```
+
+`on` writes the built-in table for all three families to `routing.json`,
+`off` sets every family to `"anthropic"`, and each prints the mapping now in
+effect, as `status` does. Other keys in the file, such as `usage_file`, are
+kept.
+
 ### Account operations
 
 ```sh

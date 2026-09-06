@@ -1,8 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,7 +9,10 @@ use anyhow::{Context, Result, bail};
 use claude_code_proxy::providers::codex::{CodexAuthStatus, CodexProvider};
 use tracing::warn;
 
-use crate::file_watch::{SharedWatchedFile, WatchedFile, WatchedValue};
+use crate::{
+    file_watch::{SharedWatchedFile, WatchedFile, WatchedValue},
+    private_file,
+};
 
 const DEFAULT_ALIAS: &str = "default";
 const MAX_ALIAS_LEN: usize = 32;
@@ -188,24 +189,7 @@ impl AccountManager {
         if let Err(error) = set_private_dir(parent) {
             warn!(path = %parent.display(), %error, "could not restrict account directory permissions");
         }
-        let temp = parent.join(format!(".active-account.{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .with_context(|| format!("could not create {}", temp.display()))?;
-            file.write_all(format!("{}\n", alias.as_str()).as_bytes())
-                .context("could not write active-account")?;
-            file.sync_all().context("could not sync active-account")?;
-            fs::rename(&temp, &path).context("could not replace active-account")?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            return Err(write_failure_error(error, &temp, fs::remove_file(&temp)));
-        }
-        sync_directory(parent);
+        private_file::replace(&path, format!("{}\n", alias.as_str()).as_bytes())?;
         Ok(())
     }
 
@@ -284,38 +268,6 @@ impl AccountManager {
                 .or_else(|| self.default_auth_file.clone());
             Arc::new(auth_file.map_or_else(CodexProvider::new, CodexProvider::with_auth_file))
         }))
-    }
-}
-
-/// Combines a failed active-account write with the outcome of removing its temporary file.
-///
-/// A temporary file that was never created reports `NotFound`, which is nothing to clean up; any
-/// other cleanup failure is folded into the returned error so an orphaned file is never dropped
-/// silently.
-fn write_failure_error(
-    error: anyhow::Error,
-    temp: &Path,
-    cleanup: std::io::Result<()>,
-) -> anyhow::Error {
-    match cleanup {
-        Ok(()) => error,
-        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => error,
-        Err(cleanup) => {
-            anyhow::anyhow!("{error}; could not clean up {}: {cleanup}", temp.display())
-        }
-    }
-}
-
-/// Persists a completed rename, so a power failure cannot lose the selection the write returned.
-///
-/// A filesystem that refuses to sync a directory still holds the renamed file, so the switch has
-/// already succeeded and only its durability is reduced.
-fn sync_directory(path: &Path) {
-    match File::open(path).and_then(|directory| directory.sync_all()) {
-        Ok(()) => {}
-        Err(error) => {
-            warn!(path = %path.display(), %error, "could not sync account directory")
-        }
     }
 }
 
@@ -475,7 +427,7 @@ mod tests {
         fs::write(&path, b"wall\n").unwrap();
         // Restoring the timestamp reproduces what a coarse-mtime filesystem reports for a
         // same-length rewrite: metadata identical to the selection already in effect.
-        OpenOptions::new()
+        fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()

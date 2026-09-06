@@ -75,6 +75,48 @@ fn cli_reports_and_switches_accounts_in_an_isolated_config_dir() {
     );
 }
 
+#[test]
+fn routing_toggles_the_file_and_reports_the_mapping_in_effect() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.config_dir().join("routing.json");
+
+    let status = sandbox.run(&["routing", "status"]);
+    assert!(status.status.success(), "{status:?}");
+    assert_eq!(
+        stdout(&status),
+        "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)\n"
+    );
+    assert!(!path.exists());
+
+    let off = sandbox.run(&["routing", "off"]);
+    assert!(off.status.success(), "{off:?}");
+    assert_eq!(
+        stdout(&off),
+        "opus=anthropic sonnet=anthropic haiku=anthropic\n"
+    );
+
+    fs::write(
+        &path,
+        br#"{"models":{"opus":"anthropic"},"usage_file":false}"#,
+    )
+    .unwrap();
+    let on = sandbox.run(&["routing", "on"]);
+    assert!(on.status.success(), "{on:?}");
+    assert_eq!(
+        stdout(&on),
+        "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna\n"
+    );
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(document["usage_file"], serde_json::Value::Bool(false));
+    assert_eq!(document["models"]["opus"], "gpt-6-astra");
+
+    fs::write(&path, b"[]").unwrap();
+    let on = sandbox.run(&["routing", "on"]);
+    assert!(!on.status.success(), "{on:?}");
+    assert!(stderr(&on).contains("invalid routing.json"), "{on:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"[]");
+}
+
 /// A proxy URL the upstream Codex client rejects makes it panic while building; the quiet status
 /// contract still has to hold.
 #[test]

@@ -1,10 +1,17 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use claude_code_proxy::providers::codex::translate::model_allowlist::ALLOWED_MODELS;
 use serde::Deserialize;
 
-use crate::file_watch::{WatchedFile, WatchedValue};
+use crate::{
+    file_watch::{WatchedFile, WatchedValue},
+    private_file,
+};
 
 const DEFAULT_MODELS: [(Tier, &str); 3] = [
     (Tier::Opus, "gpt-6-astra"),
@@ -20,14 +27,20 @@ enum Tier {
 }
 
 impl Tier {
+    const ALL: [Self; 3] = [Self::Opus, Self::Sonnet, Self::Haiku];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Opus => "opus",
+            Self::Sonnet => "sonnet",
+            Self::Haiku => "haiku",
+        }
+    }
+
     fn from_model(model: &str) -> Option<Self> {
-        [
-            ("opus", Self::Opus),
-            ("sonnet", Self::Sonnet),
-            ("haiku", Self::Haiku),
-        ]
-        .into_iter()
-        .find_map(|(name, tier)| model.contains(name).then_some(tier))
+        Self::ALL
+            .into_iter()
+            .find(|tier| model.contains(tier.name()))
     }
 }
 
@@ -69,6 +82,94 @@ impl ModelRouting {
     }
 }
 
+/// Renders every family as `tier=model`, with `anthropic` for families the mapping relays.
+impl fmt::Display for ModelRouting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, tier) in Tier::ALL.into_iter().enumerate() {
+            let model = self
+                .models
+                .get(&tier)
+                .and_then(Option::as_deref)
+                .unwrap_or("anthropic");
+            write!(
+                f,
+                "{}{}={model}",
+                if index == 0 { "" } else { " " },
+                tier.name()
+            )?;
+        }
+        if !self.from_file {
+            f.write_str(" (built-in defaults)")?;
+        }
+        Ok(())
+    }
+}
+
+/// The complete `models` map a `routing` command writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RoutingTable {
+    /// Every family on its built-in Codex model.
+    Gpt,
+    /// Every family relayed to Anthropic.
+    Anthropic,
+}
+
+impl RoutingTable {
+    fn model_for(self, tier: Tier) -> &'static str {
+        match self {
+            Self::Gpt => DEFAULT_MODELS
+                .into_iter()
+                .find_map(|(default_tier, model)| (default_tier == tier).then_some(model))
+                .unwrap_or("anthropic"),
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Locates routing.json under the proxy configuration directory.
+pub(crate) fn path(config_dir: &Path) -> PathBuf {
+    config_dir.join("routing.json")
+}
+
+/// Sets every family in routing.json to `table`, keeping the file's other keys.
+///
+/// Omitted families relay to Anthropic once the file exists, so all three are always written. A
+/// file that is not a JSON object is left untouched and reported, and the result is validated
+/// with the same parser the proxy uses before it replaces the file.
+pub(crate) fn write_table(path: &Path, table: RoutingTable) -> Result<()> {
+    let mut document = match std::fs::read(path) {
+        Ok(contents) => match serde_json::from_slice(&contents).context("invalid routing.json")? {
+            serde_json::Value::Object(document) => document,
+            _ => bail!("invalid routing.json: not a JSON object"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
+        }
+    };
+    let models = Tier::ALL
+        .into_iter()
+        .map(|tier| (tier.name().to_owned(), table.model_for(tier).into()))
+        .collect();
+    document.insert("models".to_owned(), serde_json::Value::Object(models));
+    let mut contents =
+        serde_json::to_vec_pretty(&document).context("could not encode routing.json")?;
+    contents.push(b'\n');
+    parse_config(&contents)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    private_file::replace(path, &contents)
+}
+
+/// Reads the mapping in effect for `path`, the built-in defaults when the file is missing.
+pub(crate) fn describe(path: &Path) -> Result<ModelRouting> {
+    Ok(RoutingConfig::load_from_path(path.to_owned())?
+        .value()
+        .clone())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -96,7 +197,7 @@ impl WatchedValue for ModelRouting {
 
 /// Loads routing.json at startup, rejecting malformed or invalid configuration.
 pub(crate) fn load() -> Result<RoutingConfig> {
-    RoutingConfig::load_from_path(claude_code_proxy::paths::config_dir().join("routing.json"))
+    RoutingConfig::load_from_path(path(&claude_code_proxy::paths::config_dir()))
 }
 
 /// Parses the routing file format into a request-routing snapshot.
@@ -202,6 +303,99 @@ mod tests {
             );
         }
         assert!(ModelRouting::defaults().usage_file());
+    }
+
+    #[test]
+    fn write_table_writes_every_family_and_keeps_other_keys() {
+        let (_directory, path) = test_path();
+        struct Case {
+            existing: Option<&'static [u8]>,
+            table: RoutingTable,
+            expected: &'static str,
+            usage_file: Option<bool>,
+        }
+        let cases = [
+            Case {
+                existing: None,
+                table: RoutingTable::Anthropic,
+                expected: "opus=anthropic sonnet=anthropic haiku=anthropic",
+                usage_file: None,
+            },
+            Case {
+                existing: Some(br#"{"models":{"opus":"anthropic"},"usage_file":false}"#),
+                table: RoutingTable::Gpt,
+                expected: "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
+                usage_file: Some(false),
+            },
+            Case {
+                existing: Some(br#"{"models":{"sonnet":"gpt-5.4"},"usage_file":true}"#),
+                table: RoutingTable::Anthropic,
+                expected: "opus=anthropic sonnet=anthropic haiku=anthropic",
+                usage_file: Some(true),
+            },
+            Case {
+                existing: Some(br#"{"models":{"bad":"x"}}"#),
+                table: RoutingTable::Gpt,
+                expected: "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
+                usage_file: None,
+            },
+        ];
+        for Case {
+            existing,
+            table,
+            expected,
+            usage_file,
+        } in cases
+        {
+            match existing {
+                Some(contents) => fs::write(&path, contents).unwrap(),
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            write_table(&path, table).unwrap();
+            let contents = fs::read(&path).unwrap();
+            assert_eq!(describe(&path).unwrap().to_string(), expected, "{table:?}");
+            let document: serde_json::Value = serde_json::from_slice(&contents).unwrap();
+            assert_eq!(
+                document
+                    .get("usage_file")
+                    .and_then(serde_json::Value::as_bool),
+                usage_file,
+                "{table:?}"
+            );
+            assert!(contents.ends_with(b"\n"));
+        }
+    }
+
+    #[test]
+    fn write_table_leaves_a_non_object_file_untouched() {
+        let (_directory, path) = test_path();
+        for contents in [b"[]".as_slice(), b"{not json}", b""] {
+            fs::write(&path, contents).unwrap();
+            let error = write_table(&path, RoutingTable::Gpt).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid routing.json"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn describe_reports_defaults_without_a_file_and_the_file_otherwise() {
+        let (_directory, path) = test_path();
+        assert_eq!(
+            describe(&path).unwrap().to_string(),
+            "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)"
+        );
+        fs::write(&path, br#"{"models":{"haiku":"gpt-5.6-luna"}}"#).unwrap();
+        assert_eq!(
+            describe(&path).unwrap().to_string(),
+            "opus=anthropic sonnet=anthropic haiku=gpt-5.6-luna"
+        );
+        fs::write(&path, b"{").unwrap();
+        assert!(describe(&path).is_err());
     }
 
     #[test]
