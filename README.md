@@ -63,6 +63,49 @@ when `routing.json` is absent.
 Codex responses carry the most recently relayed Anthropic rate-limit headers
 so the client's quota display stays populated during Codex traffic.
 
+## Compaction
+
+When Claude Code compacts a conversation routed to Codex (`/compact` or
+automatic), the proxy sends the transcript to Codex with a trailing
+compaction trigger and gets back an opaque encrypted item. Claude Code's
+normal summary request then completes as usual, and the proxy stores a
+checkpoint holding that encrypted item, retained recent context, and the
+exact summary text as an anchor. On a later turn whose first message
+contains that summary text, the proxy replays the checkpoint to Codex
+instead of the summary, plus everything sent since. A lookup miss falls
+back to Claude Code's summary. A replay that Codex rejects as invalid
+surfaces that error for the turn and drops the checkpoint, so the next
+turn uses the summary; transient upstream failures keep it. The feature
+is on for Codex-routed conversations that carry Claude Code's session
+headers, and the library's `serverCompaction` setting does not apply to
+this proxy.
+
+Codex requests carry Claude Code's session and agent identity, which the
+library uses as the prompt cache key and, when its `previousResponseId`
+continuation is enabled, for append-only continuation.
+
+Checkpoints live under `codex/compactions` in the proxy cache root
+(`$XDG_CACHE_HOME/claude-code-proxy`, by default
+`~/.cache/claude-code-proxy`), in a private directory of private files,
+and survive proxy restarts. Deleting the directory only costs native
+replay for the conversations it held.
+
+| Limit | Value |
+|---|---|
+| Total size | 64 MiB |
+| Checkpoint count | 128 |
+| Size per checkpoint | 4 MiB |
+| Age since last use | 7 days |
+
+Least recently used checkpoints are evicted first across all sessions and
+accounts. Checkpoints are isolated by account and Codex model, so
+`claude-codex-proxy use <alias>` mid-conversation switches to an account
+that cannot see the previous account's checkpoint and gets the portable
+summary instead; switching back replays again. Re-logging in to the same
+alias with a different account behaves like a different account. Each
+agent or subagent Claude Code spawns gets its own checkpoints, never
+replaying the main conversation's and vice versa.
+
 ## Install (Arch)
 
 ```sh

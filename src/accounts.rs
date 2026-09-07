@@ -107,6 +107,9 @@ pub(crate) struct AccountManager {
     /// The `None` arm is covered by `tests/cli_smoke.rs`, which runs the real binary through
     /// `load`; covering it here would require process-global environment mutation.
     default_auth_file: Option<PathBuf>,
+    /// Native compaction checkpoints for every account, under the proxy cache root: losing them
+    /// only costs native replay, and it keeps conversation content out of the configuration tree.
+    compaction_dir: PathBuf,
     active: SharedWatchedFile<AccountAlias>,
     providers: Mutex<HashMap<AccountAlias, Arc<CodexProvider>>>,
 }
@@ -138,6 +141,14 @@ impl AccountManager {
         self
     }
 
+    /// Stores compaction checkpoints under `directory`, keeping a test off the real cache
+    /// root.
+    #[cfg(test)]
+    pub(crate) fn with_compaction_dir(mut self, directory: PathBuf) -> Self {
+        self.compaction_dir = directory;
+        self
+    }
+
     fn with_active(
         config_dir: PathBuf,
         default_auth_file: Option<PathBuf>,
@@ -146,6 +157,7 @@ impl AccountManager {
         Self {
             config_dir,
             default_auth_file,
+            compaction_dir: claude_code_proxy::paths::compaction_cache_dir(),
             active: SharedWatchedFile::new(active),
             providers: Mutex::new(HashMap::new()),
         }
@@ -266,7 +278,11 @@ impl AccountManager {
             let auth_file = alias
                 .credential_path(&self.config_dir)
                 .or_else(|| self.default_auth_file.clone());
-            Arc::new(auth_file.map_or_else(CodexProvider::new, CodexProvider::with_auth_file))
+            Arc::new(
+                auth_file
+                    .map_or_else(CodexProvider::new, CodexProvider::with_auth_file)
+                    .with_compaction_cache(self.compaction_dir.clone()),
+            )
         }))
     }
 }
@@ -551,6 +567,66 @@ mod tests {
                 .all(|pair| Arc::ptr_eq(&pair[0], &pair[1]))
         );
         assert_eq!(manager.cached_provider_count(), 1);
+    }
+
+    #[test]
+    fn account_providers_leave_compaction_storage_untouched_until_requests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cases = [
+            ("missing", false, false),
+            ("blocked by file", true, false),
+            ("read-only directory", false, true),
+        ];
+        for (name, blocked, read_only) in cases {
+            let root = test_dir();
+            for alias in ["default", "work"] {
+                seed_auth(&root, alias, auth_json(alias));
+            }
+            let cache = root.join("cache/compactions");
+            fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            if blocked {
+                fs::write(&cache, b"not a directory").unwrap();
+            }
+            if read_only {
+                fs::create_dir(&cache).unwrap();
+                fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            for manager in [
+                AccountManager::load(root.to_path_buf()).unwrap(),
+                AccountManager::without_selection(root.to_path_buf()),
+            ] {
+                let manager = manager
+                    .with_default_auth_file(test_default_auth_file(&root))
+                    .with_compaction_dir(cache.clone());
+                for alias in ["default", "work"] {
+                    let alias = AccountAlias::new(alias).unwrap();
+                    let provider = manager.provider_for(&alias);
+                    assert!(
+                        provider.auth_status().unwrap().is_some(),
+                        "{name}, {alias:?}"
+                    );
+                    manager.use_alias(&alias).unwrap();
+                    assert!(
+                        Arc::ptr_eq(&provider, manager.resolve_selected().provider()),
+                        "{name}, {alias:?}"
+                    );
+                }
+                assert_eq!(manager.cached_provider_count(), 2, "{name}");
+            }
+            if blocked {
+                assert_eq!(fs::read(&cache).unwrap(), b"not a directory", "{name}");
+            } else if read_only {
+                assert_eq!(fs::read_dir(&cache).unwrap().count(), 0, "{name}");
+                assert_eq!(
+                    fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+                    0o500,
+                    "{name}"
+                );
+            } else {
+                assert!(!cache.exists(), "{name}");
+            }
+        }
     }
 
     #[test]

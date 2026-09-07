@@ -76,6 +76,57 @@ fn cli_reports_and_switches_accounts_in_an_isolated_config_dir() {
 }
 
 #[test]
+fn account_commands_do_not_require_writable_compaction_storage() {
+    let cases = [
+        ("missing", false, false),
+        ("blocked by file", true, false),
+        ("read-only directory", false, true),
+    ];
+    for (name, blocked, read_only) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.seed_credentials("default");
+        sandbox.seed_credentials("work");
+        let cache = sandbox
+            .root
+            .join("home/.cache/claude-code-proxy/codex/compactions");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        if blocked {
+            fs::write(&cache, b"not a directory").unwrap();
+        }
+        if read_only {
+            fs::create_dir(&cache).unwrap();
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        for command in [
+            &["status"][..],
+            &["status", "--quiet"],
+            &["accounts"],
+            &["use", "work"],
+            &["status"],
+            &["use", "default"],
+        ] {
+            let output = sandbox.run(command);
+            assert!(output.status.success(), "{name}, {command:?}: {output:?}");
+            if command == ["status", "--quiet"] {
+                assert_silent(&output);
+            }
+        }
+        if blocked {
+            assert_eq!(fs::read(&cache).unwrap(), b"not a directory", "{name}");
+        } else if read_only {
+            assert_eq!(fs::read_dir(&cache).unwrap().count(), 0, "{name}");
+            assert_eq!(
+                fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+                0o500,
+                "{name}"
+            );
+        } else {
+            assert!(!cache.exists(), "{name}");
+        }
+    }
+}
+
+#[test]
 fn routing_toggles_the_file_and_reports_the_mapping_in_effect() {
     let sandbox = Sandbox::new();
     let path = sandbox.config_dir().join("routing.json");
@@ -263,6 +314,7 @@ impl Sandbox {
             .env_remove("RUST_LOG")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
             .env_remove("ANTHROPIC_BASE_URL")
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID");

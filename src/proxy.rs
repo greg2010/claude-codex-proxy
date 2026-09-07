@@ -13,7 +13,9 @@ use axum::{
 };
 use bytes::Bytes;
 use claude_code_proxy::{
-    MessagesRequest, Provider, RequestContext, json_error, providers::codex::CodexProvider,
+    MessagesRequest, Provider, RequestContext, json_error,
+    providers::codex::{CodexProvider, translate::request::is_compact_messages_request},
+    request_identity::ConversationIdentity,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -129,13 +131,20 @@ fn messages_route(headers: &HeaderMap, body: &[u8], routing: &ModelRouting) -> M
         return MessagesRoute::RelayToAnthropic;
     }
 
-    match peek.tools {
-        None | Some(serde_json::Value::Null) => MessagesRoute::RelayToAnthropic,
-        Some(serde_json::Value::Array(tools)) if tools.is_empty() => {
-            MessagesRoute::RelayToAnthropic
-        }
-        Some(_) => MessagesRoute::Codex(codex_model.to_owned(), routing.comes_from_file()),
+    let toolless = match &peek.tools {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(tools)) => tools.is_empty(),
+        Some(_) => false,
+    };
+    // Only a tool-less body needs the full parse: with tools present the route is Codex either
+    // way, and compaction requests are the one tool-less shape that must not relay.
+    if toolless
+        && !serde_json::from_slice::<MessagesRequest>(body)
+            .is_ok_and(|request| is_compact_messages_request(&request))
+    {
+        return MessagesRoute::RelayToAnthropic;
     }
+    MessagesRoute::Codex(codex_model.to_owned(), routing.comes_from_file())
 }
 
 fn request_routing(state: &AppState) -> ModelRouting {
@@ -284,8 +293,14 @@ where
                 );
             }
             info!(codex_model = %model, "routing Messages request to Codex");
-            let mut response =
-                handle_codex(selected.provider(), body, model, bypass_override).await;
+            let mut response = handle_codex(
+                selected.provider(),
+                &parts.headers,
+                body,
+                model,
+                bypass_override,
+            )
+            .await;
             state
                 .usage_file
                 .capture_snapshot(selected.alias(), selected.provider());
@@ -309,6 +324,7 @@ where
 
 async fn handle_codex(
     provider: &CodexProvider,
+    headers: &HeaderMap,
     body: Bytes,
     model: String,
     bypass_override: bool,
@@ -323,19 +339,30 @@ async fn handle_codex(
             );
         }
     };
+    let (context, identity) = codex_request_context(headers);
     provider
-        .handle_messages(
-            message,
-            RequestContext {
-                req_id: uuid::Uuid::new_v4().to_string(),
-                session_id: None,
-                session_seq: None,
-                provider: "codex".to_owned(),
-                traffic: None,
-                monitor: None,
-            },
-        )
+        .handle_messages_with_conversation_identity(message, context, identity)
         .await
+}
+
+fn codex_request_context(headers: &HeaderMap) -> (RequestContext, Option<ConversationIdentity>) {
+    let identity = ConversationIdentity::from_headers(headers);
+    let session_id = identity.as_ref().map(|identity| match identity {
+        ConversationIdentity::Main(session_id) | ConversationIdentity::Agent(session_id, _) => {
+            session_id.clone()
+        }
+    });
+    (
+        RequestContext {
+            req_id: uuid::Uuid::new_v4().to_string(),
+            session_id,
+            session_seq: None,
+            provider: "codex".to_owned(),
+            traffic: None,
+            monitor: None,
+        },
+        identity,
+    )
 }
 
 fn codex_message(
@@ -466,6 +493,11 @@ mod tests {
                 MessagesRoute::Codex("gpt-5.6-luna".to_owned(), false),
             ),
             (
+                br#"{"model":"gpt-5.6-luna"}"#.as_slice(),
+                Some("auto-mode-classifier"),
+                MessagesRoute::Codex("gpt-5.6-luna".to_owned(), false),
+            ),
+            (
                 br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
                 None,
                 MessagesRoute::Codex("gpt-6-astra".to_owned(), false),
@@ -493,6 +525,116 @@ mod tests {
                 headers.insert("anthropic-beta", anthropic_beta.parse().unwrap());
             }
             assert_eq!(messages_route(&headers, body, &routing), expected);
+        }
+    }
+
+    #[test]
+    fn compaction_requests_follow_model_routing_without_requiring_tools() {
+        let defaults = ModelRouting::defaults();
+        let configured =
+            parse_config(br#"{"models":{"opus":"anthropic","sonnet":"gpt-5.4"}}"#).unwrap();
+        let cases = [
+            ("claude-opus-5", &defaults, Some("gpt-6-astra"), false),
+            ("sonnet", &defaults, Some("gpt-5.6-terra"), false),
+            ("claude-haiku-4-5", &defaults, Some("gpt-5.6-luna"), false),
+            ("claude-opus-5", &configured, None, false),
+            ("claude-sonnet-4-6", &configured, Some("gpt-5.4"), true),
+            ("haiku", &configured, None, false),
+            ("fable", &defaults, None, false),
+            ("gpt-5.4", &configured, Some("gpt-5.4"), false),
+            ("gpt-unlisted", &configured, Some("gpt-unlisted"), false),
+        ];
+        let compact_text = concat!(
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+            "Your task is to create a detailed summary of the conversation so far."
+        );
+        let compact_shapes = [
+            serde_json::json!({
+                "system": "You are a helpful AI assistant tasked with summarizing conversations.",
+                "messages": [{"role": "user", "content": "prior conversation"}]
+            }),
+            serde_json::json!({
+                "system": [{"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}],
+                "messages": []
+            }),
+            serde_json::json!({
+                "system": "You are Claude Code.",
+                "messages": [{"role": "user", "content": compact_text}]
+            }),
+            serde_json::json!({
+                "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "prior result"},
+                    {"type": "text", "text": compact_text}
+                ]}]
+            }),
+        ];
+        let tools = [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!([{"name": "Read", "input_schema": {"type": "object"}}])),
+        ];
+
+        for (model, routing, expected_model, bypass) in cases {
+            for shape in &compact_shapes {
+                for tools in &tools {
+                    let mut body = shape.clone();
+                    body["model"] = model.into();
+                    body["max_tokens"] = 1.into();
+                    if let Some(tools) = tools {
+                        body["tools"] = tools.clone();
+                    }
+                    let expected = expected_model
+                        .map_or(MessagesRoute::RelayToAnthropic, |model| {
+                            MessagesRoute::Codex(model.to_owned(), bypass)
+                        });
+                    assert_eq!(
+                        messages_route(
+                            &HeaderMap::new(),
+                            &serde_json::to_vec(&body).unwrap(),
+                            routing
+                        ),
+                        expected,
+                        "body={body}, configured={}",
+                        routing.comes_from_file()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toolless_side_queries_are_not_mistaken_for_compactions() {
+        let compact_text = concat!(
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+            "Your task is to create a detailed summary of the conversation so far."
+        );
+        let cases = [
+            serde_json::json!({"messages": [{"role": "user", "content": "/compact"}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far."}]}),
+            serde_json::json!({"messages": [{"role": "assistant", "content": compact_text}]}),
+            serde_json::json!({"messages": [
+                {"role": "user", "content": compact_text},
+                {"role": "user", "content": "a later query"}
+            ]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": compact_text}
+            ]}]}),
+            serde_json::json!({"system": "You are Claude Code.", "messages": []}),
+            serde_json::json!({"system": "You are a helpful AI assistant tasked with summarizing conversations.", "messages": 5}),
+        ];
+        for mut body in cases {
+            body["model"] = "claude-sonnet-4-6".into();
+            assert_eq!(
+                messages_route(
+                    &HeaderMap::new(),
+                    &serde_json::to_vec(&body).unwrap(),
+                    &ModelRouting::defaults()
+                ),
+                MessagesRoute::RelayToAnthropic,
+                "{body}"
+            );
         }
     }
 
@@ -564,34 +706,273 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn codex_request_context_uses_validated_header_identity() {
+        use claude_code_proxy::request_identity::{
+            CLAUDE_AGENT_HEADER, CLAUDE_PARENT_AGENT_HEADER, CLAUDE_SESSION_HEADER,
+            ConversationIdentity,
+        };
+
+        let cases = [
+            (
+                "main",
+                vec![(CLAUDE_SESSION_HEADER, "session-a")],
+                Some(ConversationIdentity::Main("session-a".to_owned())),
+                Some("session-a"),
+            ),
+            (
+                "trimmed main",
+                vec![(CLAUDE_SESSION_HEADER, " \tsession-a\t ")],
+                Some(ConversationIdentity::Main("session-a".to_owned())),
+                Some("session-a"),
+            ),
+            (
+                "direct agent",
+                vec![
+                    (CLAUDE_SESSION_HEADER, "session-a"),
+                    (CLAUDE_AGENT_HEADER, "agent-a"),
+                ],
+                Some(ConversationIdentity::Agent(
+                    "session-a".to_owned(),
+                    "agent-a".to_owned(),
+                )),
+                Some("session-a"),
+            ),
+            (
+                "nested agent",
+                vec![
+                    (CLAUDE_SESSION_HEADER, "session-a"),
+                    (CLAUDE_AGENT_HEADER, "child"),
+                    (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+                ],
+                Some(ConversationIdentity::Agent(
+                    "session-a".to_owned(),
+                    "child".to_owned(),
+                )),
+                Some("session-a"),
+            ),
+            (
+                "sibling agent",
+                vec![
+                    (CLAUDE_SESSION_HEADER, "session-a"),
+                    (CLAUDE_AGENT_HEADER, "sibling"),
+                    (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+                ],
+                Some(ConversationIdentity::Agent(
+                    "session-a".to_owned(),
+                    "sibling".to_owned(),
+                )),
+                Some("session-a"),
+            ),
+            (
+                "other session",
+                vec![
+                    (CLAUDE_SESSION_HEADER, "session-b"),
+                    (CLAUDE_AGENT_HEADER, "child"),
+                    (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+                ],
+                Some(ConversationIdentity::Agent(
+                    "session-b".to_owned(),
+                    "child".to_owned(),
+                )),
+                Some("session-b"),
+            ),
+            ("no headers", vec![], None, None),
+            (
+                "agent without session",
+                vec![(CLAUDE_AGENT_HEADER, "agent-a")],
+                None,
+                None,
+            ),
+            (
+                "parent without agent",
+                vec![
+                    (CLAUDE_SESSION_HEADER, "session-a"),
+                    (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+                ],
+                None,
+                None,
+            ),
+            (
+                "parent only",
+                vec![(CLAUDE_PARENT_AGENT_HEADER, "parent")],
+                None,
+                None,
+            ),
+            (
+                "agent and parent without session",
+                vec![
+                    (CLAUDE_AGENT_HEADER, "child"),
+                    (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+                ],
+                None,
+                None,
+            ),
+            (
+                "unrelated session header",
+                vec![("session_id", "session-a")],
+                None,
+                None,
+            ),
+        ];
+        for (name, values, expected_identity, expected_session) in cases {
+            let mut headers = HeaderMap::new();
+            for (key, value) in values {
+                headers.append(key, value.parse().unwrap());
+            }
+            let (context, identity) = codex_request_context(&headers);
+            assert_eq!(identity, expected_identity, "{name}");
+            assert_eq!(context.session_id.as_deref(), expected_session, "{name}");
+            assert_eq!(context.provider, "codex", "{name}");
+            assert!(context.session_seq.is_none(), "{name}");
+            assert!(context.traffic.is_none(), "{name}");
+            assert!(context.monitor.is_none(), "{name}");
+            assert!(uuid::Uuid::parse_str(&context.req_id).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn malformed_conversation_headers_never_downgrade_to_main() {
+        use claude_code_proxy::request_identity::{
+            CLAUDE_AGENT_HEADER, CLAUDE_PARENT_AGENT_HEADER, CLAUDE_SESSION_HEADER,
+        };
+
+        let malformed = [
+            HeaderValue::from_static(""),
+            HeaderValue::from_static(" \t "),
+            HeaderValue::from_static("two values"),
+            HeaderValue::from_static("two\tvalues"),
+            HeaderValue::from_static("first,second"),
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+            "x".repeat(513).parse().unwrap(),
+        ];
+        let valid = [
+            (CLAUDE_SESSION_HEADER, "session-a"),
+            (CLAUDE_AGENT_HEADER, "agent-a"),
+            (CLAUDE_PARENT_AGENT_HEADER, "parent"),
+        ];
+        for (field, _) in valid {
+            for value in &malformed {
+                let mut headers = HeaderMap::new();
+                for (key, value) in valid {
+                    headers.append(key, value.parse().unwrap());
+                }
+                headers.insert(field, value.clone());
+                let (context, identity) = codex_request_context(&headers);
+                assert_eq!(identity, None, "field={field}, value={value:?}");
+                assert_eq!(context.session_id, None, "field={field}, value={value:?}");
+            }
+            for duplicate in ["duplicate", ""] {
+                let mut headers = HeaderMap::new();
+                for (key, value) in valid {
+                    headers.append(key, value.parse().unwrap());
+                }
+                headers.append(field, duplicate.parse().unwrap());
+                let (context, identity) = codex_request_context(&headers);
+                assert_eq!(identity, None, "duplicate field={field}");
+                assert_eq!(context.session_id, None, "duplicate field={field}");
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn anthropic_file_mapping_preserves_body_at_relay_boundary() {
+    async fn anthropic_routes_preserve_bytes_and_headers_at_relay_boundary() {
         let directory = test_dir();
         let path = directory.join("routing.json");
-        fs::write(&path, br#"{"models":{"haiku":"anthropic"}}"#).unwrap();
+        fs::write(
+            &path,
+            br#"{"models":{"haiku":"anthropic","sonnet":"gpt-5.4"}}"#,
+        )
+        .unwrap();
         let state = AppState::for_test(
             test_accounts(&directory.join("config")),
-            RoutingConfig::load_from_path(path.clone()).unwrap(),
+            RoutingConfig::load_from_path(path).unwrap(),
             directory.join("usage.json"),
         );
-        let input = Bytes::from_static(
-            br#"{"model":"claude-haiku-4","tools":[{}],"metadata":{"user_id":"a"}}"#,
-        );
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/v1/messages")
-            .body(Body::from(input.clone()))
-            .unwrap();
-        let received = Arc::new(Mutex::new(None));
-        let captured = Arc::clone(&received);
+        let cases = [
+            (
+                "/v1/messages",
+                false,
+                r#" { "model": "claude-haiku-4", "tools": [{}], "metadata": {"user_id": "a"} } "#,
+            ),
+            (
+                "/v1/messages?beta=true",
+                false,
+                r#" { "model": "claude-haiku-4", "system": "You are a helpful AI assistant tasked with summarizing conversations.", "messages": [], "unknown": "a" } "#,
+            ),
+            (
+                "/v1/messages",
+                true,
+                r#" { "model": "claude-sonnet-4", "tools": [{}], "system": "You are a helpful AI assistant tasked with summarizing conversations.", "messages": [] } "#,
+            ),
+            (
+                "/v1/messages",
+                false,
+                r#" { "model": "claude-sonnet-4", "messages": [], "tools": [] } "#,
+            ),
+            (
+                "/v1/messages",
+                false,
+                r#" { "model": "fable", "system": "You are a helpful AI assistant tasked with summarizing conversations.", "messages": [] } "#,
+            ),
+            (
+                "/v1/messages/count_tokens",
+                false,
+                r#" { "model": "claude-sonnet-4", "tools": [{}] } "#,
+            ),
+            ("/v1/messages", false, "not json"),
+        ];
+        for (uri, classifier, input) in cases {
+            let input = Bytes::copy_from_slice(input.as_bytes());
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("authorization", "Bearer anthropic-token")
+                .header("x-api-key", "anthropic-key")
+                .header("anthropic-version", "2023-06-01")
+                .header("x-claude-code-session-id", "session-a")
+                .header("x-claude-code-agent-id", "malformed,agent")
+                .header("connection", "keep-alive")
+                .header("content-type", "application/json")
+                .body(Body::from(input.clone()))
+                .unwrap();
+            request
+                .headers_mut()
+                .append("anthropic-beta", "feature".parse().unwrap());
+            request.headers_mut().append(
+                "anthropic-beta",
+                if classifier {
+                    "auto-mode-classifier-2026-07-16"
+                } else {
+                    "other"
+                }
+                .parse()
+                .unwrap(),
+            );
+            request
+                .headers_mut()
+                .append("x-custom", HeaderValue::from_bytes(b"\xff").unwrap());
+            let headers = request.headers().clone();
+            let received = Arc::new(Mutex::new(None));
+            let captured = Arc::clone(&received);
 
-        proxy_request_with_relay(&state, request, move |_, _, _, _, _, body| async move {
-            *captured.lock().unwrap() = Some(body);
-            Response::new(Body::empty())
-        })
-        .await;
+            proxy_request_with_relay(
+                &state,
+                request,
+                move |_, _, method, uri, headers, body| async move {
+                    *captured.lock().unwrap() = Some((method, uri, headers, body));
+                    Response::new(Body::empty())
+                },
+            )
+            .await;
 
-        assert_eq!(*received.lock().unwrap(), Some(input));
+            assert_eq!(
+                *received.lock().unwrap(),
+                Some((Method::POST, uri.parse().unwrap(), headers, input)),
+                "uri={uri}, classifier={classifier}"
+            );
+            assert_eq!(state.accounts.cached_provider_count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -706,9 +1087,8 @@ mod tests {
     }
 
     #[test]
-    fn classifier_header_matches_all_raw_values() {
+    fn classifier_header_matches_all_raw_values_even_for_compactions() {
         let routing = ModelRouting::defaults();
-        let body = br#"{"model":"claude-sonnet-4-5-20250929","tools":[{}]}"#;
         let cases = [
             vec![
                 "feature".parse().unwrap(),
@@ -722,12 +1102,21 @@ mod tests {
             for value in values {
                 headers.append("anthropic-beta", value);
             }
-            assert_eq!(
-                messages_route(&headers, body, &routing),
-                MessagesRoute::RelayToAnthropic,
-                "headers: {:?}",
-                headers
-            );
+            for model in ["claude-sonnet-4-5-20250929", "claude-opus-5"] {
+                for tools in [serde_json::json!([]), serde_json::json!([{}])] {
+                    let body = serde_json::json!({
+                        "model": model,
+                        "tools": tools,
+                        "system": "You are a helpful AI assistant tasked with summarizing conversations.",
+                        "messages": []
+                    });
+                    assert_eq!(
+                        messages_route(&headers, &serde_json::to_vec(&body).unwrap(), &routing),
+                        MessagesRoute::RelayToAnthropic,
+                        "headers={headers:?}, body={body}"
+                    );
+                }
+            }
         }
     }
 }

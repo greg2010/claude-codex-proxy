@@ -11,13 +11,13 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 http-body = "1"
-claude-code-proxy = { git = "https://github.com/greg2010/claude-code-proxy", rev = "ce098a5" }
+claude-code-proxy = { git = "https://github.com/greg2010/claude-code-proxy", rev = "75f90a4548baed633b836340338c17643d392069" }
 listenfd = "1"
 pin-project-lite = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
