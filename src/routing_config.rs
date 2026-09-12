@@ -57,6 +57,10 @@ impl Tier {
             .into_iter()
             .find(|tier| model.contains(tier.name()))
     }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.name() == name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,8 +152,8 @@ pub(crate) fn path(config_dir: &Path) -> PathBuf {
 
 /// Sets every family in routing.json to `table`, keeping the file's other keys.
 ///
-/// Omitted families relay to Anthropic once the file exists, so all four are always written. A
-/// file that is not a JSON object is left untouched and reported, and the result is validated
+/// Omitted families relay to Anthropic once the file exists, so every family is always written.
+/// A file that is not a JSON object is left untouched and reported, and the result is validated
 /// with the same parser the proxy uses before it replaces the file.
 pub(crate) fn write_table(path: &Path, table: RoutingTable) -> Result<()> {
     let mut document = match std::fs::read(path) {
@@ -220,12 +224,9 @@ pub(crate) fn parse_config(contents: &[u8]) -> Result<ModelRouting> {
     let config: FileConfig = serde_json::from_slice(contents).context("invalid routing.json")?;
     let mut models = HashMap::new();
     for (tier, model) in config.models {
-        let tier = match tier.as_str() {
-            "fable" => Tier::Fable,
-            "opus" => Tier::Opus,
-            "sonnet" => Tier::Sonnet,
-            "haiku" => Tier::Haiku,
-            _ => bail!("invalid routing.json: unknown model tier {tier:?}"),
+        let tier = match Tier::from_name(&tier) {
+            Some(tier) => tier,
+            None => bail!("invalid routing.json: unknown model tier {tier:?}"),
         };
         let model = match model.as_str() {
             "anthropic" => None,

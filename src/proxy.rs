@@ -644,38 +644,38 @@ mod tests {
     fn routing_file_mapping_controls_codex_selection() {
         let routing =
             parse_config(br#"{"models":{"sonnet":"gpt-5.4","haiku":"anthropic"}}"#).unwrap();
+        let fable_routed = parse_config(br#"{"models":{"fable":"gpt-6-astra"}}"#).unwrap();
         let headers = HeaderMap::new();
         let cases = [
             (
                 br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
+                &routing,
                 MessagesRoute::RelayToAnthropic,
             ),
             (
                 br#"{"model":"claude-sonnet-4","tools":[{}]}"#.as_slice(),
+                &routing,
                 MessagesRoute::Codex("gpt-5.4".to_owned(), true),
             ),
             (
                 br#"{"model":"claude-haiku-4","tools":[{}]}"#.as_slice(),
+                &routing,
                 MessagesRoute::RelayToAnthropic,
             ),
             (
                 br#"{"model":"claude-fable-5-1[1m]","tools":[{}]}"#.as_slice(),
+                &routing,
                 MessagesRoute::RelayToAnthropic,
             ),
-        ];
-        for (body, expected) in cases {
-            assert_eq!(messages_route(&headers, body, &routing), expected);
-        }
-
-        let fable_routed = parse_config(br#"{"models":{"fable":"gpt-6-astra"}}"#).unwrap();
-        assert_eq!(
-            messages_route(
-                &headers,
-                br#"{"model":"claude-fable-5-1[1m]","tools":[{}]}"#,
-                &fable_routed
+            (
+                br#"{"model":"claude-fable-5-1[1m]","tools":[{}]}"#.as_slice(),
+                &fable_routed,
+                MessagesRoute::Codex("gpt-6-astra".to_owned(), true),
             ),
-            MessagesRoute::Codex("gpt-6-astra".to_owned(), true)
-        );
+        ];
+        for (body, routing, expected) in cases {
+            assert_eq!(messages_route(&headers, body, routing), expected);
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RoutingAction {
-    /// Route opus, sonnet, and haiku to their built-in Codex models.
+    /// Route every family to its built-in Codex model.
     On,
     /// Relay every family to Anthropic.
     Off,
@@ -241,16 +241,8 @@ fn report_status(alias: &AccountAlias, status: Option<&CodexAuthStatus>) -> anyh
     Ok(())
 }
 
-/// Evaluates `status --quiet` with the fork's own stderr mirroring and panic output suppressed.
-///
-/// Skipping the tracing subscriber is not enough: the fork's logger mirrors warnings to stderr
-/// regardless, and building a Codex provider can warn about the native certificate store. The
-/// guard therefore covers every account and provider access the command performs.
-///
-/// The upstream Codex HTTP client panics rather than reporting a broken proxy environment, which
-/// would leave the command writing a panic message and exiting 101. A caught panic is reported as
-/// a missing credential instead, keeping the exit-code-only contract callers script against. Only
-/// the quiet path silences panics; every other command keeps reporting them.
+/// Runs `status --quiet` with stderr silenced and panics caught: the fork's logger mirrors
+/// warnings regardless of subscriber, and the Codex client panics on a broken proxy environment.
 fn quiet_status(load: impl FnOnce() -> anyhow::Result<AccountManager>) -> bool {
     let _guard = claude_code_proxy::logging::suppress_stderr();
     let previous_hook = std::panic::take_hook();

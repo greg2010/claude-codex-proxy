@@ -5,17 +5,18 @@ with GPT models served via Codex, while everything else continues to Anthropic
 untouched. Claude Code keeps requesting its normal models; per-family routing
 decides which requests are rewritten for Codex and which relay to Anthropic,
 so a session can, for example, run sonnet and haiku traffic on GPT while opus
-stays on Anthropic. The built-in mapping:
+stays on Anthropic. The Codex model of each family, the one `routing on`
+writes and a `routing.json` entry selects:
 
-| Requested family | Sent to Codex |
+| Requested family | Codex model |
 |---|---|
 | fable | `gpt-6-astra` |
 | opus | `gpt-5.6-sol` |
 | sonnet | `gpt-5.6-terra` |
 | haiku | `gpt-5.6-luna` |
 
-Without a `routing.json`, `fable` relays to Anthropic and the other three
-families go to Codex.
+Without a `routing.json`, `opus`, `sonnet`, and `haiku` go to their Codex
+model and `fable` relays to Anthropic.
 
 Matching is by family substring on `POST /v1/messages`, so full ids
 (`claude-opus-5`, dated haiku ids) and bare aliases both match. Toolless
@@ -39,7 +40,7 @@ The same directory contains Codex credentials and the active-account file.
 
 `models` accepts only `fable`, `opus`, `sonnet`, and `haiku`. Each value is an upstream
 allowlisted `gpt-*` model id or `"anthropic"`. Omitted tiers and `"anthropic"` relay to
-Anthropic. With no file, the built-in table above applies. The proxy reloads
+Anthropic. With no file, the built-in defaults apply. The proxy reloads
 the file before each Messages request. Invalid updates retain the last valid
 mapping and are logged; deleting the file restores the built-in defaults.
 Models selected by this file bypass the upstream global Codex model override.
