@@ -500,7 +500,7 @@ mod tests {
             (
                 br#"{"model":"claude-opus-5","tools":[{}]}"#.as_slice(),
                 None,
-                MessagesRoute::Codex("gpt-6-astra".to_owned(), false),
+                MessagesRoute::Codex("gpt-5.6-sol".to_owned(), false),
             ),
             (
                 br#"{"model":"sonnet"}"#.as_slice(),
@@ -533,14 +533,16 @@ mod tests {
         let defaults = ModelRouting::defaults();
         let configured =
             parse_config(br#"{"models":{"opus":"anthropic","sonnet":"gpt-5.4"}}"#).unwrap();
+        let fable_routed = parse_config(br#"{"models":{"fable":"gpt-6-astra"}}"#).unwrap();
         let cases = [
-            ("claude-opus-5", &defaults, Some("gpt-6-astra"), false),
+            ("claude-opus-5", &defaults, Some("gpt-5.6-sol"), false),
             ("sonnet", &defaults, Some("gpt-5.6-terra"), false),
             ("claude-haiku-4-5", &defaults, Some("gpt-5.6-luna"), false),
             ("claude-opus-5", &configured, None, false),
             ("claude-sonnet-4-6", &configured, Some("gpt-5.4"), true),
             ("haiku", &configured, None, false),
             ("fable", &defaults, None, false),
+            ("claude-fable-5-1", &fable_routed, Some("gpt-6-astra"), true),
             ("gpt-5.4", &configured, Some("gpt-5.4"), false),
             ("gpt-unlisted", &configured, Some("gpt-unlisted"), false),
         ];
@@ -656,10 +658,24 @@ mod tests {
                 br#"{"model":"claude-haiku-4","tools":[{}]}"#.as_slice(),
                 MessagesRoute::RelayToAnthropic,
             ),
+            (
+                br#"{"model":"claude-fable-5-1[1m]","tools":[{}]}"#.as_slice(),
+                MessagesRoute::RelayToAnthropic,
+            ),
         ];
         for (body, expected) in cases {
             assert_eq!(messages_route(&headers, body, &routing), expected);
         }
+
+        let fable_routed = parse_config(br#"{"models":{"fable":"gpt-6-astra"}}"#).unwrap();
+        assert_eq!(
+            messages_route(
+                &headers,
+                br#"{"model":"claude-fable-5-1[1m]","tools":[{}]}"#,
+                &fable_routed
+            ),
+            MessagesRoute::Codex("gpt-6-astra".to_owned(), true)
+        );
     }
 
     #[test]

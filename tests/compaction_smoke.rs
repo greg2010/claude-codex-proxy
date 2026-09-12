@@ -152,7 +152,7 @@ impl Fixture {
         fs::write(root.join("config/codex/active-account"), "my\n")?;
         fs::write(
             root.join("config/routing.json"),
-            r#"{"models":{"opus":"gpt-6-astra","sonnet":"gpt-5.6-terra"},"usage_file":false}"#,
+            r#"{"models":{"opus":"gpt-5.6-sol","sonnet":"gpt-5.6-terra"},"usage_file":false}"#,
         )?;
         let upstream = Upstream::default();
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -382,7 +382,7 @@ async fn native_checkpoint_survives_restart_and_account_model_switches() -> Test
         .expect("fixture lock")
         .clone();
     assert_eq!(requests.len(), 2, "native compaction plus portable summary");
-    assert_eq!(requests[0].body["model"], "gpt-6-astra");
+    assert_eq!(requests[0].body["model"], "gpt-5.6-sol");
     assert_eq!(
         requests[0].body["input"]
             .as_array()

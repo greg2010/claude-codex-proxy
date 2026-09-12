@@ -13,27 +13,42 @@ use crate::{
     private_file,
 };
 
-const DEFAULT_MODELS: [(Tier, &str); 3] = [
-    (Tier::Opus, "gpt-6-astra"),
-    (Tier::Sonnet, "gpt-5.6-terra"),
-    (Tier::Haiku, "gpt-5.6-luna"),
-];
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Tier {
+    Fable,
     Opus,
     Sonnet,
     Haiku,
 }
 
 impl Tier {
-    const ALL: [Self; 3] = [Self::Opus, Self::Sonnet, Self::Haiku];
+    const ALL: [Self; 4] = [Self::Fable, Self::Opus, Self::Sonnet, Self::Haiku];
 
     fn name(self) -> &'static str {
         match self {
+            Self::Fable => "fable",
             Self::Opus => "opus",
             Self::Sonnet => "sonnet",
             Self::Haiku => "haiku",
+        }
+    }
+
+    /// Returns this tier's Codex model id.
+    fn codex_model(self) -> &'static str {
+        match self {
+            Self::Fable => "gpt-6-astra",
+            Self::Opus => "gpt-5.6-sol",
+            Self::Sonnet => "gpt-5.6-terra",
+            Self::Haiku => "gpt-5.6-luna",
+        }
+    }
+
+    /// Returns the Codex model this tier relays to without a routing file, or `None` to relay to
+    /// Anthropic.
+    fn default_target(self) -> Option<&'static str> {
+        match self {
+            Self::Fable => None,
+            _ => Some(self.codex_model()),
         }
     }
 
@@ -72,9 +87,12 @@ impl ModelRouting {
     /// Provides the built-in Codex mapping when no routing file exists.
     pub(crate) fn defaults() -> Self {
         Self {
-            models: DEFAULT_MODELS
+            models: Tier::ALL
                 .into_iter()
-                .map(|(tier, model)| (tier, Some(model.to_owned())))
+                .filter_map(|tier| {
+                    tier.default_target()
+                        .map(|model| (tier, Some(model.to_owned())))
+                })
                 .collect(),
             from_file: false,
             usage_file: true,
@@ -117,10 +135,7 @@ pub(crate) enum RoutingTable {
 impl RoutingTable {
     fn model_for(self, tier: Tier) -> &'static str {
         match self {
-            Self::Gpt => DEFAULT_MODELS
-                .into_iter()
-                .find_map(|(default_tier, model)| (default_tier == tier).then_some(model))
-                .unwrap_or("anthropic"),
+            Self::Gpt => tier.codex_model(),
             Self::Anthropic => "anthropic",
         }
     }
@@ -133,7 +148,7 @@ pub(crate) fn path(config_dir: &Path) -> PathBuf {
 
 /// Sets every family in routing.json to `table`, keeping the file's other keys.
 ///
-/// Omitted families relay to Anthropic once the file exists, so all three are always written. A
+/// Omitted families relay to Anthropic once the file exists, so all four are always written. A
 /// file that is not a JSON object is left untouched and reported, and the result is validated
 /// with the same parser the proxy uses before it replaces the file.
 pub(crate) fn write_table(path: &Path, table: RoutingTable) -> Result<()> {
@@ -206,6 +221,7 @@ pub(crate) fn parse_config(contents: &[u8]) -> Result<ModelRouting> {
     let mut models = HashMap::new();
     for (tier, model) in config.models {
         let tier = match tier.as_str() {
+            "fable" => Tier::Fable,
             "opus" => Tier::Opus,
             "sonnet" => Tier::Sonnet,
             "haiku" => Tier::Haiku,
@@ -243,11 +259,13 @@ mod tests {
 
     #[test]
     fn parses_and_validates_routing_files() {
-        let cases: [(&[u8], bool); 5] = [
+        let cases: [(&[u8], bool); 7] = [
             (
                 br#"{"models":{"sonnet":"gpt-5.6-terra","haiku":"anthropic"}}"#,
                 true,
             ),
+            (br#"{"models":{"fable":"gpt-6-astra"}}"#, true),
+            (br#"{"models":{"fable":"anthropic"}}"#, true),
             (br#"{"models":{"other":"gpt-5.6-terra"}}"#, false),
             (br#"{"models":{"sonnet":"claude-sonnet"}}"#, false),
             (br#""#, false),
@@ -267,7 +285,12 @@ mod tests {
             (
                 "claude-opus-5",
                 defaults.model_for("claude-opus-5"),
-                Some("gpt-6-astra"),
+                Some("gpt-5.6-sol"),
+            ),
+            (
+                "claude-fable-5-1",
+                defaults.model_for("claude-fable-5-1"),
+                None,
             ),
             ("claude-opus-5", configured.model_for("claude-opus-5"), None),
             (
@@ -318,25 +341,25 @@ mod tests {
             Case {
                 existing: None,
                 table: RoutingTable::Anthropic,
-                expected: "opus=anthropic sonnet=anthropic haiku=anthropic",
+                expected: "fable=anthropic opus=anthropic sonnet=anthropic haiku=anthropic",
                 usage_file: None,
             },
             Case {
                 existing: Some(br#"{"models":{"opus":"anthropic"},"usage_file":false}"#),
                 table: RoutingTable::Gpt,
-                expected: "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
+                expected: "fable=gpt-6-astra opus=gpt-5.6-sol sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
                 usage_file: Some(false),
             },
             Case {
                 existing: Some(br#"{"models":{"sonnet":"gpt-5.4"},"usage_file":true}"#),
                 table: RoutingTable::Anthropic,
-                expected: "opus=anthropic sonnet=anthropic haiku=anthropic",
+                expected: "fable=anthropic opus=anthropic sonnet=anthropic haiku=anthropic",
                 usage_file: Some(true),
             },
             Case {
                 existing: Some(br#"{"models":{"bad":"x"}}"#),
                 table: RoutingTable::Gpt,
-                expected: "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
+                expected: "fable=gpt-6-astra opus=gpt-5.6-sol sonnet=gpt-5.6-terra haiku=gpt-5.6-luna",
                 usage_file: None,
             },
         ];
@@ -364,6 +387,14 @@ mod tests {
                 usage_file,
                 "{table:?}"
             );
+            assert_eq!(
+                document["models"]["fable"],
+                match table {
+                    RoutingTable::Gpt => "gpt-6-astra",
+                    RoutingTable::Anthropic => "anthropic",
+                },
+                "{table:?}"
+            );
             assert!(contents.ends_with(b"\n"));
         }
     }
@@ -387,12 +418,12 @@ mod tests {
         let (_directory, path) = test_path();
         assert_eq!(
             describe(&path).unwrap().to_string(),
-            "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)"
+            "fable=anthropic opus=gpt-5.6-sol sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)"
         );
         fs::write(&path, br#"{"models":{"haiku":"gpt-5.6-luna"}}"#).unwrap();
         assert_eq!(
             describe(&path).unwrap().to_string(),
-            "opus=anthropic sonnet=anthropic haiku=gpt-5.6-luna"
+            "fable=anthropic opus=anthropic sonnet=anthropic haiku=gpt-5.6-luna"
         );
         fs::write(&path, b"{").unwrap();
         assert!(describe(&path).is_err());

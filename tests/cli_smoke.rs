@@ -135,7 +135,7 @@ fn routing_toggles_the_file_and_reports_the_mapping_in_effect() {
     assert!(status.status.success(), "{status:?}");
     assert_eq!(
         stdout(&status),
-        "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)\n"
+        "fable=anthropic opus=gpt-5.6-sol sonnet=gpt-5.6-terra haiku=gpt-5.6-luna (built-in defaults)\n"
     );
     assert!(!path.exists());
 
@@ -143,7 +143,7 @@ fn routing_toggles_the_file_and_reports_the_mapping_in_effect() {
     assert!(off.status.success(), "{off:?}");
     assert_eq!(
         stdout(&off),
-        "opus=anthropic sonnet=anthropic haiku=anthropic\n"
+        "fable=anthropic opus=anthropic sonnet=anthropic haiku=anthropic\n"
     );
 
     fs::write(
@@ -155,11 +155,12 @@ fn routing_toggles_the_file_and_reports_the_mapping_in_effect() {
     assert!(on.status.success(), "{on:?}");
     assert_eq!(
         stdout(&on),
-        "opus=gpt-6-astra sonnet=gpt-5.6-terra haiku=gpt-5.6-luna\n"
+        "fable=gpt-6-astra opus=gpt-5.6-sol sonnet=gpt-5.6-terra haiku=gpt-5.6-luna\n"
     );
     let document: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(document["usage_file"], serde_json::Value::Bool(false));
-    assert_eq!(document["models"]["opus"], "gpt-6-astra");
+    assert_eq!(document["models"]["opus"], "gpt-5.6-sol");
+    assert_eq!(document["models"]["fable"], "gpt-6-astra");
 
     fs::write(&path, b"[]").unwrap();
     let on = sandbox.run(&["routing", "on"]);

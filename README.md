@@ -9,16 +9,20 @@ stays on Anthropic. The built-in mapping:
 
 | Requested family | Sent to Codex |
 |---|---|
-| opus | `gpt-6-astra` |
+| fable | `gpt-6-astra` |
+| opus | `gpt-5.6-sol` |
 | sonnet | `gpt-5.6-terra` |
 | haiku | `gpt-5.6-luna` |
+
+Without a `routing.json`, `fable` relays to Anthropic and the other three
+families go to Codex.
 
 Matching is by family substring on `POST /v1/messages`, so full ids
 (`claude-opus-5`, dated haiku ids) and bare aliases both match. Toolless
 Messages requests relay to Anthropic as side queries, except explicit `gpt-*`
-model ids, which pass to Codex unchanged. Any other model (e.g. fable) and
-every other path relay to Anthropic with bodies unmodified; headers pass through
-minus hop-by-hop, with Host rewritten.
+model ids, which pass to Codex unchanged. A model matching no family, and
+every other path, relay to Anthropic with bodies unmodified; headers pass
+through minus hop-by-hop, with Host rewritten.
 
 ## Routing configuration
 
@@ -33,7 +37,7 @@ The same directory contains Codex credentials and the active-account file.
 {"models":{"sonnet":"gpt-5.6-terra","haiku":"anthropic"}}
 ```
 
-`models` accepts only `opus`, `sonnet`, and `haiku`. Each value is an upstream
+`models` accepts only `fable`, `opus`, `sonnet`, and `haiku`. Each value is an upstream
 allowlisted `gpt-*` model id or `"anthropic"`. Omitted tiers and `"anthropic"` relay to
 Anthropic. With no file, the built-in table above applies. The proxy reloads
 the file before each Messages request. Invalid updates retain the last valid
@@ -144,10 +148,11 @@ connection.
 claude-codex-proxy routing on|off|status
 ```
 
-`on` writes the built-in table for all three families to `routing.json`,
-`off` sets every family to `"anthropic"`, and each prints the mapping now in
-effect, as `status` does. Other keys in the file, such as `usage_file`, are
-kept.
+`on` writes every family to its Codex model (`fable` to `gpt-6-astra`, `opus`
+to `gpt-5.6-sol`, `sonnet` to `gpt-5.6-terra`, `haiku` to `gpt-5.6-luna`),
+`off` writes every family to `"anthropic"`, and each prints the mapping now
+in effect, as `status` does. Other keys in the file, such as `usage_file`,
+are kept.
 
 ### Account operations
 
